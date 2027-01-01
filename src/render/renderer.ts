@@ -48,7 +48,7 @@ export class Renderer {
   tool: ToolHandler | null = null;
   mouse: WPt = { x: 0, y: 0 };
   onHover?: (p: WPt) => void;
-  gfx: 'fast' | 'realistic' = 'fast';
+  gfx: 'fast' | 'realistic' | 'photo' = 'fast';
   private s3d: Scene3D | null = null;
   private terrain!: Sprite;
   private game!: Game;
@@ -195,19 +195,20 @@ export class Renderer {
     this.tool?.draw?.(this.preview, c.scale);
     this.zoneTint.alpha = this.view.zoning ? 0.55 : 0.13;
     this.zoneTint.visible = this.gfx === 'fast' || this.view.zoning;
-    if (this.gfx === 'realistic') this.s3d?.frame(c, this.el.clientWidth, this.el.clientHeight);
+    if (this.gfx !== 'fast') this.s3d?.frame(c, this.el.clientWidth, this.el.clientHeight);
   }
 
-  /** Fast: the flat Pixi map. Realistic: a three.js scene under a transparent Pixi layer of overlays, tools and labels. */
-  async setGraphics(mode: 'fast' | 'realistic') {
+  /** Fast: the flat Pixi map. Realistic: a three.js scene under a transparent Pixi layer of overlays, tools and labels,
+   *  built lazily around the view. Photo: the same scene with everything kept loaded at full detail. */
+  async setGraphics(mode: 'fast' | 'realistic' | 'photo') {
     this.gfx = mode;
-    const real = mode === 'realistic';
+    const real = mode !== 'fast';
     if (real && !this.s3d) {
       const { Scene3D } = await import('./scene3d'); // three.js loads only when first asked for
-      if (this.disposed || this.gfx !== 'realistic') return;
+      if (this.disposed || this.gfx === 'fast') return;
       this.s3d = new Scene3D(this.game); this.el.prepend(this.s3d.canvas);
     }
-    if (this.s3d) this.s3d.canvas.style.display = real ? 'block' : 'none';
+    if (this.s3d) { this.s3d.photo = this.gfx === 'photo'; this.s3d.canvas.style.display = real ? 'block' : 'none'; }
     this.terrain.visible = this.buildings.visible = !real;
     this.lv.forEach((set, l) => { if (l > 0) for (const c of set) c.visible = !real; }); // tunnels keep their dashed outline
     this.veh.forEach((c, i) => { c.visible = !real || i === 0; });

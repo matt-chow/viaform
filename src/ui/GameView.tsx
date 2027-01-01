@@ -53,7 +53,8 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
       if (import.meta.env.DEV) (window as unknown as { viaform: Ctx }).viaform = c; // console debugging
       update(() => { S.tool = 'select'; S.sel = null; S.capture = null; });
       r.tool = makeTool('select', c);
-      if (localStorage.getItem('viaform.gfx') === 'realistic') r.setGraphics('realistic');
+      const gfx = localStorage.getItem('viaform.gfx');
+      if (gfx === 'realistic' || gfx === 'photo') r.setGraphics(gfx);
     });
     // autosave every 2 minutes; a failure is reported, never silent
     const auto = setInterval(() => { if (game.ready) game.save().catch((e) => game.toast(`Autosave failed: ${e?.message ?? e}`, 'warn')); }, 120_000);
@@ -148,8 +149,8 @@ function ViewControls({ ctx, onChange }: { ctx: Ctx; onChange: () => void }) {
   const set = (f: () => void) => { f(); onChange(); };
   return (
     <div className="viewctl panel">
-      <label>Graphics <select value={ctx.r.gfx} onChange={(e) => { const m = e.target.value as 'fast' | 'realistic'; localStorage.setItem('viaform.gfx', m); ctx.r.setGraphics(m).then(onChange); onChange(); }}>
-        <option value="fast">Fast</option><option value="realistic">Realistic (slower)</option>
+      <label>Graphics <select value={ctx.r.gfx} onChange={(e) => { const m = e.target.value as typeof ctx.r.gfx; localStorage.setItem('viaform.gfx', m); ctx.r.setGraphics(m).then(onChange); onChange(); }}>
+        <option value="fast">Fast</option><option value="realistic">Realistic (slower)</option><option value="photo">Photography (all loaded, slowest)</option>
       </select></label>
       <label>Overlay <select value={v.overlay} onChange={(e) => set(() => { v.overlay = e.target.value as Overlay; })}>{OVERLAYS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}</select></label>
       <label>Layer <select value={v.layer ?? ''} onChange={(e) => set(() => { v.layer = e.target.value === '' ? null : +e.target.value; })}>
