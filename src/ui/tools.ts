@@ -1,0 +1,453 @@
+// Map tools: road drawing, selection/editing, bulldozer, zoning brush, transit, interchange placement, capture.
+import type { Graphics } from 'pixi.js';
+import type { Game } from '../game/client';
+import { Network, type SegProps } from '../game/network';
+import { advisories, buildRoad, controls, type Anchor } from '../game/edit';
+import { bez, nearestOnPoly, sampleBezier, type V2 } from '../game/geom';
+import { ROAD_SPECS, segWidth } from '../game/roads';
+import { segCost } from '../game/costs';
+import { CELL, isWater } from '../game/world';
+import { placeBlueprint, transform, type Blueprint } from '../game/blueprint';
+import { makePreset } from '../game/presets';
+import { ZONE_COLORS } from '../game/types';
+import { EXPLODE, levelOf } from '../render/roads';
+import type { Renderer, ToolHandler, WPt } from '../render/renderer';
+import { S, update, type ToolName } from './store';
+
+export interface Ctx { game: Game; r: Renderer }
+
+const ROUTE_COLORS = [0x3fd0b0, 0xe0a040, 0x6a9cf0, 0xd070c0, 0x90c050, 0xe06a6a, 0x50b8e0];
+const money = (v: number) => (Math.abs(v) >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : `$${Math.round(v / 1e3)}k`);
+
+const snapR = (c: Ctx) => Math.max(4, 12 / c.r.cam.scale);
+const Y = (c: Ctx, y: number, z: number) => (c.r.view.exploded ? y - z * EXPLODE : y);
+const inLayer = (c: Ctx, z: number) => c.r.view.layer === null || levelOf(z) === c.r.view.layer;
+
+/** Commit the working network if affordable, otherwise roll it back. */
+export function commit(c: Ctx, changed: number[] = []) {
+  const cost = c.game.editCost();
+  if (!c.game.canAfford(cost)) { c.game.revert(); c.game.toast('Not enough funds for this construction', 'warn'); return; }
+  const warn = changed.length ? advisories(c.game.net, changed) : [];
+  c.game.commit();
+  update(() => { S.warnings = warn; });
+}
+
+function nearNode(c: Ctx, p: WPt, zPref: number, exclude?: number) {
+  const net = c.game.net, r = snapR(c);
+  let best: number | undefined, bs = Infinity;
+  for (const sid of net.segsNear(p.x, p.y, r)) {
+    const s = net.segs.get(sid)!;
+    for (const id of [s.a, s.b]) {
+      if (id === exclude) continue;
+      const n = net.nodes.get(id)!, d = Math.hypot(n.x - p.x, Y(c, n.y, n.z) - p.y);
+      if (d > r || !inLayer(c, n.z)) continue;
+      const score = d + Math.abs(n.z - zPref) * 0.5; // stacked nodes: prefer the one nearest the working height
+      if (score < bs) { bs = score; best = id; }
+    }
+  }
+  return best;
+}
+
+function nearSeg(c: Ctx, p: WPt, zPref: number, filter?: (id: number) => boolean) {
+  const net = c.game.net, r = snapR(c);
+  let best: { id: number; t: number; d: number; z: number } | null = null, bs = Infinity;
+  for (const id of net.segsNear(p.x, p.y, r + 20)) {
+    if (filter && !filter(id)) continue;
+    const s = net.segs.get(id)!, w = segWidth(s) / 2;
+    const h = nearestOnPoly(net.geo(id).poly, p.x, p.y);
+    if (h.d > r + w) continue;
+    const t = net.tAtS(id, h.s), z = net.zAt(s, t);
+    if (!inLayer(c, z)) continue;
+    const score = Math.max(0, h.d - w) + Math.abs(z - zPref) * 0.5;
+    if (score < bs) { bs = score; best = { id, t, d: h.d, z }; }
+  }
+  return best;
+}
+
+function resolve(c: Ctx, p: WPt, e: { shiftKey: boolean; ctrlKey: boolean }, z: number, from?: Anchor): Anchor {
+  const net = c.game.net;
+  if (!e.shiftKey) {
+    const n = nearNode(c, p, z);
+    if (n !== undefined) { const N = net.nodes.get(n)!; return { x: N.x, y: N.y, z: N.z, node: n }; }
+    const h = nearSeg(c, p, z);
+    if (h) { const q = net.pointAt(h.id, h.t); return { x: q.x, y: q.y, z: q.z, seg: { id: h.id, t: h.t } }; }
+  }
+  let { x, y } = p;
+  if (e.ctrlKey && from) { // 15° angle and 5 m length steps
+    const a = Math.round(Math.atan2(y - from.y, x - from.x) / (Math.PI / 12)) * (Math.PI / 12), l = Math.round(Math.hypot(x - from.x, y - from.y) / 5) * 5;
+    x = from.x + Math.cos(a) * l; y = from.y + Math.sin(a) * l;
+  } else if (e.ctrlKey) { x = Math.round(x / 5) * 5; y = Math.round(y / 5) * 5; }
+  return { x, y, z };
+}
+
+function strokeBez(g: Graphics, c: Ctx, A: { x: number; y: number; z: number }, c1: V2, c2: V2, B: { x: number; y: number; z: number }) {
+  const pts = sampleBezier(A, c1, c2, B, 4);
+  pts.forEach((q, i) => { const z = A.z + (B.z - A.z) * (i / (pts.length - 1)); if (i) g.lineTo(q.x, Y(c, q.y, z)); else g.moveTo(q.x, Y(c, q.y, z)); });
+}
+
+function anchorMark(g: Graphics, c: Ctx, a: Anchor, scale: number) {
+  const r = 5 / scale;
+  g.circle(a.x, Y(c, a.y, a.z), r).stroke({ width: 1.5 / scale, color: a.node !== undefined ? 0x7fd0ff : a.seg ? 0xf0d060 : 0xffffff, alpha: 0.9 });
+}
+
+// ---------------------------------------------------------------- road
+function roadTool(c: Ctx): ToolHandler {
+  let start: Anchor | null = null, ctrl: V2 | null = null, hover: Anchor | null = null;
+  const props = (): SegProps => {
+    const R = S.road, one = R.oneWay;
+    return { type: R.type, lanesF: R.lanesF, lanesB: one ? 0 : R.lanesB, ...(one ? { median: 0 } : {}) };
+  };
+  const reset = () => { start = null; ctrl = null; update(() => { S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
+  reset();
+  const preview = (b: Anchor) => {
+    if (!start) return;
+    const tmp = new Network(), a = tmp.addNode(start.x, start.y, start.z), e = tmp.addNode(b.x, b.y, b.z);
+    const [c1, c2] = controls(start, b, ctrl ?? undefined);
+    const id = tmp.addSeg(a, e, props(), c1, c2), L = tmp.length(id);
+    const cost = segCost(tmp, tmp.segs.get(id)!, (x, y) => isWater(c.game.world, x, y));
+    const warn = advisories(tmp, [id]);
+    const grade = L > 1 ? ((b.z - start.z) / L) * 100 : 0;
+    update(() => { S.hint = `${Math.round(L)} m · grade ${grade.toFixed(1)}% · ${money(cost)}${ctrl || !S.road.curve ? '' : ' · click to set the curve'}`; S.warnings = warn; });
+  };
+  return {
+    cursor: 'crosshair',
+    down(p, e) {
+      const a = resolve(c, p, e, S.road.elev, start ?? undefined);
+      if (!start) { start = a; update(() => { S.hint = S.road.curve ? 'Click to place the curve control point' : 'Click to end the road (it continues from there)'; }); return true; }
+      if (S.road.curve && !ctrl) { ctrl = { x: p.x, y: p.y }; return true; }
+      const { ids, end } = buildRoad(c.game.net, start, a, props(), ctrl ?? undefined, S.road.autoJoin);
+      const N = c.game.net.nodes.get(end)!;
+      commit(c, ids);
+      start = { x: N.x, y: N.y, z: N.z, node: end }; ctrl = null;
+      return true;
+    },
+    move(p, e) { hover = resolve(c, p, e, S.road.elev, start ?? undefined); preview(hover); },
+    key(e) { if (e.key === 'Escape') { reset(); return true; } return false; },
+    cancel: reset,
+    draw(g, scale) {
+      if (hover) anchorMark(g, c, hover, scale);
+      if (!start || !hover) return;
+      anchorMark(g, c, start, scale);
+      const [c1, c2] = controls(start, hover, ctrl ?? undefined);
+      const w = segWidth({ lanesF: S.road.lanesF, lanesB: S.road.oneWay ? 0 : S.road.lanesB, median: S.road.oneWay ? 0 : ROAD_SPECS[S.road.type].median, shoulder: ROAD_SPECS[S.road.type].shoulder });
+      strokeBez(g, c, start, c1, c2, hover); g.stroke({ width: Math.max(w, 2 / scale), color: ROAD_SPECS[S.road.type].color, alpha: 0.55, cap: 'round' });
+      if (ctrl) { g.moveTo(start.x, start.y).lineTo(ctrl.x, ctrl.y).lineTo(hover.x, hover.y).stroke({ width: 1 / scale, color: 0xffffff, alpha: 0.35 }); g.circle(ctrl.x, ctrl.y, 4 / scale).fill(0xffffff); }
+      if (S.road.oneWay) { // direction chevron at the midpoint
+        const m = bez(start, c1, c2, hover, 0.5), m2 = bez(start, c1, c2, hover, 0.52), a = Math.atan2(m2.y - m.y, m2.x - m.x), k = Math.max(4, 8 / scale);
+        g.moveTo(m.x - Math.cos(a - 0.5) * k, m.y - Math.sin(a - 0.5) * k).lineTo(m.x, m.y).lineTo(m.x - Math.cos(a + 0.5) * k, m.y - Math.sin(a + 0.5) * k).stroke({ width: 2 / scale, color: 0xffffff });
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------- select / edit
+function selectTool(c: Ctx): ToolHandler {
+  let drag: { kind: 'node'; id: number; moved: boolean } | { kind: 'c1' | 'c2'; id: number; moved: boolean } | null = null;
+  let hover: { kind: 'node' | 'seg' | 'stop'; id: number } | null = null;
+  update(() => { S.hint = 'Click a road, junction or stop to inspect · drag junctions and curve handles · Del removes'; });
+  const handleHit = (p: WPt) => {
+    const sel = S.sel; if (sel?.kind !== 'seg') return null;
+    const s = c.game.net.segs.get(sel.id); if (!s) return null;
+    for (const k of ['c1', 'c2'] as const) if (Math.hypot(s[k].x - p.x, s[k].y - p.y) < snapR(c)) return k;
+    return null;
+  };
+  const stopAt = (p: WPt) => {
+    const net = c.game.net;
+    return c.game.transit.stops.find((s) => net.segs.has(s.seg) && (() => { const q = net.pointAt(s.seg, s.t); return Math.hypot(q.x - p.x, q.y - p.y) < snapR(c); })());
+  };
+  const select = (sel: typeof S.sel) => update(() => { S.sel = sel; });
+  return {
+    down(p) {
+      const net = c.game.net, hk = handleHit(p);
+      if (hk && S.sel?.kind === 'seg') { drag = { kind: hk, id: S.sel.id, moved: false }; return true; }
+      const n = nearNode(c, p, 0);
+      if (n !== undefined) { select({ kind: 'node', id: n }); drag = { kind: 'node', id: n, moved: false }; return true; }
+      const st = stopAt(p);
+      if (st) { select({ kind: 'stop', id: st.id }); return true; }
+      const h = nearSeg(c, p, 0);
+      if (h) { select({ kind: 'seg', id: h.id }); return true; }
+      void net; select(null);
+      return false;
+    },
+    move(p, e) {
+      const net = c.game.net;
+      if (drag) {
+        let { x, y } = p; if (e.ctrlKey) { x = Math.round(x / 5) * 5; y = Math.round(y / 5) * 5; }
+        if (drag.kind === 'node') { if (net.nodes.has(drag.id)) net.moveNode(drag.id, x, y); }
+        else { const s = net.segs.get(drag.id); if (s) { s[drag.kind] = { x, y }; net.touchSeg(drag.id); } }
+        drag.moved = true;
+        const ids = drag.kind === 'node' ? net.adj.get(drag.id) ?? [] : [drag.id];
+        update(() => { S.warnings = advisories(net, ids); });
+        return;
+      }
+      const n = nearNode(c, p, 0);
+      if (n !== undefined) { hover = { kind: 'node', id: n }; return; }
+      const h = nearSeg(c, p, 0); hover = h ? { kind: 'seg', id: h.id } : null;
+    },
+    up(p) {
+      if (!drag) return;
+      const net = c.game.net, d = drag; drag = null;
+      if (!d.moved) return;
+      let changed = d.kind === 'node' ? [...(net.adj.get(d.id) ?? [])] : [d.id];
+      if (d.kind === 'node') {
+        const N = net.nodes.get(d.id)!, target = nearNode(c, p, N.z, d.id);
+        if (target !== undefined && Math.abs(net.nodes.get(target)!.z - N.z) < 2.5) { // dropping a junction on another joins them
+          net.mergeNodes(target, d.id); changed = [...(net.adj.get(target) ?? [])];
+          update(() => { S.sel = { kind: 'node', id: target }; });
+        }
+      }
+      commit(c, changed);
+    },
+    key(e) {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel) {
+        const net = c.game.net, sel = S.sel;
+        if (sel.kind === 'seg' && net.segs.has(sel.id)) { const s = net.segs.get(sel.id)!; net.removeSeg(sel.id); net.pruneNode(s.a); net.pruneNode(s.b); }
+        else if (sel.kind === 'node' && net.nodes.has(sel.id)) { const nb = (net.adj.get(sel.id) ?? []).map((id) => net.segs.get(id)!).flatMap((s) => [s.a, s.b]); net.removeNode(sel.id); nb.forEach((n) => net.pruneNode(n)); }
+        else if (sel.kind === 'stop') { const t = c.game.transit; c.game.setTransit({ ...t, stops: t.stops.filter((s) => s.id !== sel.id), routes: t.routes.map((r) => ({ ...r, stops: r.stops.filter((x) => x !== sel.id) })) }); select(null); return true; }
+        else return false;
+        select(null); commit(c); return true;
+      }
+      if (e.key === 'Escape') { select(null); return true; }
+      return false;
+    },
+    draw(g, scale) {
+      const net = c.game.net;
+      if (hover?.kind === 'node' && net.nodes.has(hover.id)) { const n = net.nodes.get(hover.id)!; g.circle(n.x, Y(c, n.y, n.z), 6 / scale).stroke({ width: 1.5 / scale, color: 0xffffff, alpha: 0.8 }); }
+      else if (hover?.kind === 'seg' && net.segs.has(hover.id)) {
+        const s = net.segs.get(hover.id)!, pts = net.geo(s.id).pts;
+        pts.forEach((q, i) => (i ? g.lineTo(q.x, Y(c, q.y, q.z)) : g.moveTo(q.x, Y(c, q.y, q.z))));
+        g.stroke({ width: segWidth(s) + 2, color: 0xffffff, alpha: 0.18, cap: 'round' });
+      }
+      if (S.sel?.kind === 'seg' && net.segs.has(S.sel.id)) {
+        const s = net.segs.get(S.sel.id)!, A = net.nodes.get(s.a)!, B = net.nodes.get(s.b)!;
+        g.moveTo(A.x, A.y).lineTo(s.c1.x, s.c1.y).moveTo(B.x, B.y).lineTo(s.c2.x, s.c2.y).stroke({ width: 1 / scale, color: 0x7fd0ff, alpha: 0.6 });
+        for (const q of [s.c1, s.c2]) g.circle(q.x, q.y, 5 / scale).fill(0x7fd0ff);
+      }
+      const tr = c.game.traceResult;
+      if (tr && S.sel?.kind === 'seg' && tr.edge >> 1 === S.sel.id) for (const path of tr.paths) {
+        for (const e of path) { const s = net.segs.get(e >> 1); if (!s) continue; const pts = net.geo(s.id).pts; pts.forEach((q, i) => (i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y))); }
+        g.stroke({ width: Math.max(2, 3 / scale), color: 0xd070ff, alpha: 0.12 });
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------- bulldoze
+function bulldozeTool(c: Ctx): ToolHandler {
+  let down = false, hover: number | null = null;
+  update(() => { S.hint = 'Click or drag over roads to remove them (half the cost is refunded)'; });
+  const hit = (p: WPt) => nearSeg(c, p, 0)?.id ?? null;
+  const remove = (id: number | null) => {
+    const net = c.game.net; if (id === null || !net.segs.has(id)) return;
+    const s = net.segs.get(id)!; net.removeSeg(id); net.pruneNode(s.a); net.pruneNode(s.b);
+  };
+  return {
+    cursor: 'not-allowed',
+    down(p) { down = true; remove(hit(p)); return true; },
+    move(p) { hover = hit(p); if (down) remove(hover); },
+    up() { if (down) { down = false; commit(c); } },
+    draw(g) {
+      const net = c.game.net; if (hover === null || !net.segs.has(hover)) return;
+      const s = net.segs.get(hover)!, pts = net.geo(hover).pts;
+      pts.forEach((q, i) => (i ? g.lineTo(q.x, Y(c, q.y, q.z)) : g.moveTo(q.x, Y(c, q.y, q.z))));
+      g.stroke({ width: segWidth(s) + 3, color: 0xe0564c, alpha: 0.6, cap: 'round' });
+    },
+  };
+}
+
+// ---------------------------------------------------------------- zoning
+function zoneTool(c: Ctx): ToolHandler {
+  let down = false, at: WPt = { x: 0, y: 0 };
+  update(() => { S.hint = 'Paint zones next to roads · [ ] brush size · zone "None" erases'; });
+  const paint = (p: WPt) => {
+    const W = c.game.world, r = S.zone.radius, cx = Math.floor(p.x / CELL), cy = Math.floor(p.y / CELL), cells: number[] = [];
+    for (let y = cy - r; y <= cy + r; y++) for (let x = cx - r; x <= cx + r; x++) {
+      if (x < 0 || y < 0 || x >= W.cw || y >= W.cw || (x - cx) ** 2 + (y - cy) ** 2 > r * r + r) continue;
+      const i = y * W.cw + x; if (!W.water[i] && (c.game.zoneType[i] !== S.zone.zone || c.game.zoneDensity[i] !== S.zone.density)) cells.push(i);
+    }
+    if (cells.length) c.game.paint(cells, S.zone.zone, S.zone.density);
+  };
+  return {
+    cursor: 'crosshair',
+    down(p) { down = true; at = p; paint(p); return true; },
+    move(p) {
+      // fill the gap since the last pointer event so fast strokes stay continuous
+      if (down) { const step = Math.max(1, S.zone.radius) * CELL, n = Math.ceil(Math.hypot(p.x - at.x, p.y - at.y) / step); for (let k = 1; k <= n; k++) paint({ x: at.x + (p.x - at.x) * k / n, y: at.y + (p.y - at.y) * k / n }); }
+      at = p;
+    },
+    up() { down = false; },
+    key(e) {
+      if (e.key === '[' || e.key === ']') { update(() => { S.zone.radius = Math.max(0, Math.min(12, S.zone.radius + (e.key === ']' ? 1 : -1))); }); return true; }
+      return false;
+    },
+    draw(g, scale) { g.circle(at.x, at.y, (S.zone.radius + 0.5) * CELL).stroke({ width: 1.5 / scale, color: S.zone.zone ? ZONE_COLORS[S.zone.zone] : 0xffffff, alpha: 0.9 }); },
+  };
+}
+
+// ---------------------------------------------------------------- transit
+function transitTool(c: Ctx): ToolHandler {
+  let hoverStop: number | null = null, hoverRoad: { id: number; t: number } | null = null;
+  const hint = () => update(() => { S.hint = S.transit.mode === 'stop' ? 'Click a street to add a stop · click a stop to edit it' : `Click stops in order (${S.transit.draft.length} so far) · Enter finishes · Esc clears`; });
+  hint();
+  const stopNear = (p: WPt) => {
+    const net = c.game.net;
+    let best: number | null = null, bd = snapR(c) + 4;
+    for (const s of c.game.transit.stops) { if (!net.segs.has(s.seg)) continue; const q = net.pointAt(s.seg, s.t), d = Math.hypot(q.x - p.x, q.y - p.y); if (d < bd) { bd = d; best = s.id; } }
+    return best;
+  };
+  const addStop = (h: { id: number; t: number }) => {
+    const G = c.game, t = structuredClone(G.transit), q = G.net.pointAt(h.id, h.t);
+    let muni = G.world.munis[0]?.name ?? 'Stop', bd = Infinity;
+    for (const m of G.world.munis) { const d = Math.hypot(m.x - q.x, m.y - q.y); if (d < bd) { bd = d; muni = m.name; } }
+    const id = t.nextId++;
+    const n = t.stops.filter((s) => s.name.startsWith(muni)).length + 1;
+    t.stops.push({ id, seg: h.id, t: h.t, name: `${muni} ${n}`, terminal: false, parkRide: false });
+    G.setTransit(t);
+    return id;
+  };
+  const finish = () => {
+    const d = S.transit.draft;
+    if (d.length >= 2) {
+      const G = c.game, t = structuredClone(G.transit), id = t.nextId++;
+      t.routes.push({ id, name: `Route ${t.routes.length + 1}`, kind: 'local', stops: [...d], headway: 600, fleet: 'standard', color: ROUTE_COLORS[t.routes.length % ROUTE_COLORS.length], signalPriority: false });
+      G.setTransit(t);
+      update(() => { S.sel = { kind: 'route', id }; });
+    }
+    update(() => { S.transit.draft = []; }); hint();
+  };
+  return {
+    cursor: 'crosshair',
+    down(p) {
+      const st = stopNear(p);
+      if (S.transit.mode === 'stop') {
+        if (st !== null) update(() => { S.sel = { kind: 'stop', id: st }; });
+        else if (hoverRoad) { const id = addStop(hoverRoad); update(() => { S.sel = { kind: 'stop', id }; }); }
+        return true;
+      }
+      const id = st ?? (hoverRoad ? addStop(hoverRoad) : null);
+      if (id !== null && S.transit.draft[S.transit.draft.length - 1] !== id) update(() => { S.transit.draft = [...S.transit.draft, id]; });
+      hint();
+      return true;
+    },
+    move(p) {
+      hoverStop = stopNear(p);
+      const h = nearSeg(c, p, 0, (id) => c.game.net.segs.get(id)!.type !== 'motorway');
+      hoverRoad = h ? { id: h.id, t: h.t } : null;
+    },
+    key(e) {
+      if (e.key === 'Enter' && S.transit.mode === 'route') { finish(); return true; }
+      if (e.key === 'Escape') { update(() => { S.transit.draft = []; }); hint(); return true; }
+      return false;
+    },
+    draw(g, scale) {
+      const net = c.game.net, stops = new Map(c.game.transit.stops.map((s) => [s.id, s]));
+      const pts = S.transit.draft.map((id) => stops.get(id)).filter((s) => s && net.segs.has(s.seg)).map((s) => net.pointAt(s!.seg, s!.t));
+      if (pts.length) { pts.forEach((q, i) => (i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y))); g.stroke({ width: 3 / scale, color: 0x3fd0b0, alpha: 0.8 }); }
+      if (hoverStop !== null) { const s = stops.get(hoverStop)!; const q = net.pointAt(s.seg, s.t); g.circle(q.x, q.y, 10).stroke({ width: 2 / scale, color: 0xffffff }); }
+      else if (hoverRoad) { const q = net.pointAt(hoverRoad.id, hoverRoad.t); g.circle(q.x, q.y, 6).fill({ color: 0x3fd0b0, alpha: 0.6 }); }
+    },
+  };
+}
+
+// ---------------------------------------------------------------- interchange / blueprint placement
+let bpCache: { key: string; bp: Blueprint } | null = null;
+export function currentBlueprint(): Blueprint | null {
+  const ic = S.ic;
+  if (!ic.preset) return ic.bp;
+  const key = `${ic.preset}|${ic.opts.main}|${ic.opts.cross}|${ic.opts.rampLanes}`;
+  if (bpCache?.key !== key) bpCache = { key, bp: makePreset(ic.preset, ic.opts) };
+  return bpCache.bp;
+}
+
+function interchangeTool(c: Ctx): ToolHandler {
+  let at: WPt = { x: 0, y: 0 }, snapped = false;
+  update(() => { S.hint = 'Click to build · R / Shift+R rotate · M mirror · +/− resize · snaps to highways'; });
+  return {
+    cursor: 'copy',
+    move(p) {
+      at = p; snapped = false;
+      if (!S.ic.snap) return;
+      const net = c.game.net, R = Math.max(40, 30 / c.r.cam.scale), hwy = (s: { type: string }) => s.type === 'motorway' || s.type === 'expressway';
+      const tangent = (id: number, t: number) => { const q1 = net.pointAt(id, Math.max(0, t - 0.01)), q2 = net.pointAt(id, Math.min(1, t + 0.01)); return Math.atan2(q2.y - q1.y, q2.x - q1.x); };
+      const h = net.nearestSeg(p.x, p.y, R, hwy);
+      if (!h) return;
+      const q = net.pointAt(h.id, h.t);
+      let a = tangent(h.id, h.t);
+      at = { x: q.x, y: q.y };
+      // a second highway at a clearly different angle: snap to where the two centrelines meet
+      const h2 = net.nearestSeg(p.x, p.y, R * 3, (s) => hwy(s) && s.id !== h.id && Math.abs(Math.sin(tangent(s.id, 0.5) - a)) > 0.5);
+      if (h2) {
+        const o = net.pointAt(h2.id, h2.t), b2 = tangent(h2.id, h2.t), d = Math.sin(b2 - a);
+        const u = ((o.x - q.x) * Math.sin(b2) - (o.y - q.y) * Math.cos(b2)) / d; // distance along the first road
+        const x = { x: q.x + Math.cos(a) * u, y: q.y + Math.sin(a) * u };
+        if (Math.hypot(x.x - p.x, x.y - p.y) < R * 3) at = x;
+      }
+      // keep the player's rotation choice modulo the road direction
+      const k = Math.round((S.ic.rot - a) / (Math.PI / 2)); a += k * (Math.PI / 2);
+      S.ic.rot = a; snapped = true;
+    },
+    down() {
+      const bp = currentBlueprint(); if (!bp) return true;
+      const { added } = placeBlueprint(c.game.net, bp, { x: at.x, y: at.y, rot: S.ic.rot, mirror: S.ic.mirror, scale: S.ic.scale });
+      commit(c, added);
+      return true;
+    },
+    key(e) {
+      const k = e.key.toLowerCase();
+      if (k === 'r') { update(() => { S.ic.rot += (e.shiftKey ? -1 : 1) * (Math.PI / 12); }); return true; }
+      if (k === 'm') { update(() => { S.ic.mirror = !S.ic.mirror; }); return true; }
+      if (k === '+' || k === '=' || k === '-') { update(() => { S.ic.scale = Math.max(0.5, Math.min(2, Math.round((S.ic.scale + (k === '-' ? -0.1 : 0.1)) * 10) / 10)); }); return true; }
+      return false;
+    },
+    wheel(e) { if (!e.shiftKey && !e.altKey) return false; update(() => { S.ic.rot += Math.sign(e.deltaY) * (Math.PI / 24); }); return true; },
+    draw(g, scale) {
+      const bp0 = currentBlueprint(); if (!bp0) return;
+      const bp = transform(bp0, { rot: S.ic.rot, mirror: S.ic.mirror, scale: S.ic.scale });
+      g.circle(at.x, at.y, bp.radius * 0.92).stroke({ width: 1 / scale, color: snapped ? 0x7fd0ff : 0xffffff, alpha: 0.35 });
+      const byZ = [...bp.segs].sort((a, b) => (bp.nodes[a.a].z + bp.nodes[a.b].z) - (bp.nodes[b.a].z + bp.nodes[b.b].z));
+      for (const s of byZ) {
+        const A = bp.nodes[s.a], B = bp.nodes[s.b], o = (q: { x: number; y: number }) => ({ x: q.x + at.x, y: q.y + at.y });
+        const w = segWidth({ lanesF: s.props.lanesF ?? ROAD_SPECS[s.props.type].lanesF, lanesB: s.props.lanesB ?? ROAD_SPECS[s.props.type].lanesB, median: s.props.median ?? ROAD_SPECS[s.props.type].median, shoulder: s.props.shoulder ?? ROAD_SPECS[s.props.type].shoulder });
+        strokeBez(g, c, { ...o(A), z: A.z }, o(s.c1), o(s.c2), { ...o(B), z: B.z });
+        g.stroke({ width: w + 2, color: 0x05070a, alpha: 0.6 });
+        strokeBez(g, c, { ...o(A), z: A.z }, o(s.c1), o(s.c2), { ...o(B), z: B.z });
+        g.stroke({ width: w, color: ROAD_SPECS[s.props.type].color, alpha: 0.6 });
+      }
+      for (const n of bp.nodes) if (n.port) g.circle(n.x + at.x, n.y + at.y, 6 / scale).fill({ color: 0x7fd0ff, alpha: 0.9 });
+    },
+  };
+}
+
+// ---------------------------------------------------------------- capture
+function captureTool(c: Ctx): ToolHandler {
+  let a: WPt | null = null, b: WPt | null = null;
+  update(() => { S.hint = 'Drag a box around roads to save them as a blueprint'; });
+  return {
+    cursor: 'crosshair',
+    down(p) { a = p; b = p; return true; },
+    move(p) { if (a) b = p; },
+    up() {
+      if (!a || !b) return;
+      const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+      const net = c.game.net;
+      const ids = net.segsInRect(x0, y0, x1, y1).filter((id) => { const g = net.geo(id); return g.minX >= x0 && g.maxX <= x1 && g.minY >= y0 && g.maxY <= y1; });
+      a = b = null;
+      update(() => { S.capture = ids.length ? ids : null; if (!ids.length) S.hint = 'No roads fully inside the box'; });
+    },
+    draw(g, scale) { if (a && b) g.rect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y)).fill({ color: 0x7fd0ff, alpha: 0.08 }).stroke({ width: 1 / scale, color: 0x7fd0ff }); },
+  };
+}
+
+export function makeTool(name: ToolName, c: Ctx): ToolHandler {
+  c.r.view.zoning = name === 'zone';
+  update(() => { S.warnings = []; if (name !== 'transit') S.transit.draft = []; });
+  switch (name) {
+    case 'road': return roadTool(c);
+    case 'bulldoze': return bulldozeTool(c);
+    case 'zone': return zoneTool(c);
+    case 'transit': return transitTool(c);
+    case 'interchange': return interchangeTool(c);
+    case 'capture': return captureTool(c);
+    default: return selectTool(c);
+  }
+}

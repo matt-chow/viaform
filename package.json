@@ -1,0 +1,38 @@
+{
+  "name": "viaform",
+  "version": "1.0.0",
+  "description": "Viaform — a transportation engineering game",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "bench": "tsx bench/bench.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt-chow/viaform.git"
+  },
+  "keywords": [],
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/matt-chow/viaform/issues"
+  },
+  "homepage": "https://github.com/matt-chow/viaform#readme",
+  "dependencies": {
+    "pixi.js": "^8.24.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "tsx": "^4.23.18",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  },
+  "private": true
+}

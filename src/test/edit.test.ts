@@ -1,0 +1,40 @@
+import { describe, expect, it } from 'vitest';
+import { Network } from '../game/network';
+import { advisories, buildRoad } from '../game/edit';
+
+describe('road editing', () => {
+  it('joins an at-grade crossing but not a bridge', () => {
+    const net = new Network();
+    const a = net.addNode(0, 0), b = net.addNode(200, 0);
+    net.addSeg(a, b, { type: 'collector' });
+    const r = buildRoad(net, { x: 100, y: -100, z: 0 }, { x: 100, y: 100, z: 0 }, { type: 'local' });
+    expect(r.ids.length).toBe(2);
+    const junction = [...net.nodes.values()].find((n) => net.adj.get(n.id)!.length === 4);
+    expect(junction).toBeTruthy();
+
+    const net2 = new Network();
+    const c = net2.addNode(0, 0), d = net2.addNode(400, 0);
+    net2.addSeg(c, d, { type: 'collector' });
+    const r2 = buildRoad(net2, { x: 200, y: -140, z: 8 }, { x: 200, y: 140, z: 8 }, { type: 'local' });
+    expect(r2.ids.length).toBe(1);
+    expect(net2.segs.size).toBe(2);
+    expect(advisories(net2, r2.ids)).toEqual([]);
+  });
+
+  it('warns about low clearance, steep grades and tight curves without blocking', () => {
+    const net = new Network();
+    const c = net.addNode(0, 0), d = net.addNode(400, 0);
+    net.addSeg(c, d, { type: 'collector' });
+    const r = buildRoad(net, { x: 200, y: -60, z: 3 }, { x: 200, y: 60, z: 3 }, { type: 'motorway' });
+    const w = advisories(net, r.ids).join('\n');
+    expect(w).toMatch(/Low clearance/);
+    const r2 = buildRoad(net, { x: 1000, y: 0, z: 0 }, { x: 1100, y: 0, z: 20 }, { type: 'local' }, { x: 1000, y: 100 });
+    expect(advisories(net, r2.ids).join('\n')).toMatch(/Steep gradient/);
+  });
+
+  it('cuts long roads into editable pieces', () => {
+    const net = new Network();
+    const r = buildRoad(net, { x: 0, y: 0, z: 0 }, { x: 1000, y: 0, z: 0 }, { type: 'arterial' });
+    expect(r.ids.length).toBe(4);
+  });
+});
