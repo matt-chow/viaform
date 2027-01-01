@@ -1,4 +1,4 @@
-// Road geometry drawing: casings, fills, bridge shadows, medians, lane markings and lane-use tints.
+// Road geometry drawing: casings, fills, medians, lane markings and lane-use tints.
 import type { Graphics } from 'pixi.js';
 import type { Network } from '../game/network';
 import { LANE_W, ROAD_SPECS, laneOffset, segWidth } from '../game/roads';
@@ -11,7 +11,7 @@ export const levelOf = (z: number) => (z < -3 ? 0 : z <= 2 ? 1 : Math.min(LEVELS
 export const EXPLODE = 3; // exploded view: screen-space lift per metre of elevation
 
 export interface RoadOpts { scale: number; elevColor: boolean; exploded: boolean; markings: boolean }
-/** Per level: shadow, casing, fill, marks. */
+/** Per level: shadow (unused: the flat map has no shadows; 3D mode casts real ones), casing, fill, marks. */
 export type LevelG = [Graphics, Graphics, Graphics, Graphics];
 
 type P = { x: number; y: number; z: number };
@@ -63,10 +63,9 @@ export function drawSeg(net: Network, s: SegData, L: (lv: number) => LevelG, o: 
   const sp = ROAD_SPECS[s.type], w = segWidth(s), px = 1 / o.scale;
   const fw = Math.max(w, MIN_PX[s.type] * px), ex = o.exploded;
   for (const r of runs(net.geo(s.id).pts)) {
-    const [gs, gc, gf, gm] = L(r.lv), tunnel = r.lv === 0, bridge = r.lv >= 2;
+    const [, gc, gf, gm] = L(r.lv), tunnel = r.lv === 0, bridge = r.lv >= 2;
     const zm = r.pts[Math.floor(r.pts.length / 2)].z;
     const color = o.elevColor ? elevColor(zm) : sp.color;
-    if (bridge) { path(gs, r.pts, ex, 1.5 + zm * 0.25, 2 + zm * 0.3); gs.stroke({ width: fw + 3, color: 0x000000, alpha: 0.35 * alpha, cap: 'butt', join: 'round' }); }
     if (tunnel) {
       path(gf, r.pts, ex); gf.stroke({ width: fw, color, alpha: 0.18 * alpha, cap: 'butt', join: 'round' });
       dashed(gm, r.pts, ex, 6 * Math.max(1, px * 4), 5 * Math.max(1, px * 4)); gm.stroke({ width: Math.max(0.8, px * 1.2), color, alpha: 0.7 * alpha });
