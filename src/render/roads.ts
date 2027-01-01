@@ -47,6 +47,20 @@ function dashed(g: Graphics, pts: P[], ex: boolean, on: number, off: number) {
   }
 }
 
+/** Bridge piers every ~45 m: a cross-bar under the deck, or in the exploded view a column down to the ground. */
+function piers(g: Graphics, pts: P[], ex: boolean, halfW: number, px: number) {
+  let acc = 22;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], d = Math.hypot(b.x - a.x, b.y - a.y);
+    for (acc += d; acc >= 45; acc -= 45) {
+      const k = 1 - (acc - 45) / d, x = a.x + (b.x - a.x) * k, y = a.y + (b.y - a.y) * k, z = a.z + (b.z - a.z) * k;
+      if (ex) { g.moveTo(x, y); g.lineTo(x, y - z * EXPLODE); continue; }
+      const nx = -(b.y - a.y) / d * (halfW + 4 * Math.max(1, px)), ny = (b.x - a.x) / d * (halfW + 4 * Math.max(1, px));
+      g.moveTo(x - nx, y - ny); g.lineTo(x + nx, y + ny);
+    }
+  }
+}
+
 /** Split a polyline into runs that share a render level (runs overlap by one point). */
 function runs(pts: P[]) {
   const out: { lv: number; pts: P[] }[] = [];
@@ -71,6 +85,7 @@ export function drawSeg(net: Network, s: SegData, L: (lv: number) => LevelG, o: 
       dashed(gm, r.pts, ex, 6 * Math.max(1, px * 4), 5 * Math.max(1, px * 4)); gm.stroke({ width: Math.max(0.8, px * 1.2), color, alpha: 0.7 * alpha });
       continue;
     }
+    if (bridge && fw * o.scale > 3) { piers(gc, r.pts, ex, fw / 2, px); gc.stroke({ width: Math.max(2.2, 1.6 * px), color: 0x3a4350, alpha }); }
     path(gc, r.pts, ex); gc.stroke({ width: fw + Math.max(bridge ? 3 : 1.6, (bridge ? 2.4 : 1.4) * px), color: bridge ? 0x05070a : 0x0b0e12, alpha, cap: 'round', join: 'round' });
     path(gf, r.pts, ex); gf.stroke({ width: fw, color, alpha: 0.9 * alpha, cap: 'round', join: 'round' });
     if (s.lanesF && s.lanesB && s.median >= 2 && w * o.scale > 6) { path(gf, r.pts, ex); gf.stroke({ width: s.median * 0.7, color: 0x14181d, alpha, cap: 'butt' }); }

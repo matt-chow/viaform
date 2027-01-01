@@ -202,7 +202,7 @@ export class Renderer {
     if (!g.ready) return;
     const opts: RoadOpts = { scale: Math.pow(2, Math.round(Math.log2(c.scale) * 2) / 2), elevColor: this.view.elevColor, exploded: this.view.exploded, markings: c.scale >= 2.2 };
     const ok = `${opts.scale}|${opts.elevColor}|${opts.exploded}|${opts.markings}`;
-    if (ok !== this.seen.opts) { this.seen.opts = ok; for (const ch of this.roadChunks.values()) ch.sig = ''; this.seen.net = -1; }
+    if (ok !== this.seen.opts) { this.seen.opts = ok; for (const ch of this.roadChunks.values()) ch.sig = ''; this.seen.net = -1; this.seen.labels = -1; }
     if (this.seen.net !== g.net.version) { this.seen.net = g.net.version; this.buildRoads(opts); this.seen.edges = -1; this.seen.transit = -1; this.seen.sel = ''; }
     if (this.seen.cells !== g.cellsVer) { this.seen.cells = g.cellsVer; this.buildCells(); }
     const ea = g.edges?.at ?? 0;
@@ -461,6 +461,11 @@ export class Renderer {
       this.labels.addChild(t);
     };
     if (G.world.mode !== 'lab') for (const m of G.world.munis) add(m.name.toUpperCase(), m.x, m.y - 60, 11 + m.size * 2, 0xc8d0d8, 0.06);
+    // shortcut: one Text per elevated segment, built eagerly; pool or cull if big interchange networks get slow
+    for (const s of G.net.segs.values()) {
+      const p = G.net.pointAt(s.id, 0.5), z = Math.round(p.z);
+      if (z > 2 || z < -3) add(`${z > 0 ? '+' : '−'}${Math.abs(z)} m`, p.x, p.y - (this.view.exploded ? z * EXPLODE : 0), 9, z > 0 ? 0xffe0a0 : 0xa8b4ff, 1.1, 0x0b0e12);
+    }
     for (const h of G.highways) {
       const ids = [...h.ids].sort((a, b) => G.net.length(b) - G.net.length(a)).slice(0, Math.max(1, Math.floor(h.ids.length / 8)));
       for (const id of ids) { if (!G.net.segs.has(id)) continue; const p = G.net.pointAt(id, 0.5); add(h.label, p.x, p.y, 10, 0xffffff, 0.12, G.net.segs.get(id)!.type === 'motorway' ? 0xb0384e : 0xb05a38); }
