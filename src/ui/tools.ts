@@ -1,13 +1,13 @@
 // Map tools: road drawing, selection/editing, bulldozer, zoning brush, transit, interchange placement, capture.
 import type { Graphics } from 'pixi.js';
 import type { Game } from '../game/client';
-import { Network, type SegProps } from '../game/network';
+import { Network, segDefaults, type SegProps } from '../game/network';
 import { advisories, buildRoad, controls, type Anchor } from '../game/edit';
 import { bez, nearestOnPoly, sampleBezier, type V2 } from '../game/geom';
 import { ROAD_SPECS, segWidth } from '../game/roads';
 import { segCost } from '../game/costs';
 import { CELL, isWater } from '../game/world';
-import { placeBlueprint, transform, type Blueprint } from '../game/blueprint';
+import { fitChord, placeBlueprint, planBlueprint, type Blueprint, type Placement, type Plan } from '../game/blueprint';
 import { makePreset } from '../game/presets';
 import { ZONE_COLORS } from '../game/types';
 import { EXPLODE, levelOf } from '../render/roads';
@@ -360,12 +360,24 @@ export function currentBlueprint(): Blueprint | null {
 }
 
 function interchangeTool(c: Ctx): ToolHandler {
-  let at: WPt = { x: 0, y: 0 }, snapped = false;
-  update(() => { S.hint = 'Click to build · R / Shift+R rotate · M mirror · +/− resize · snaps to highways'; });
+  let at: WPt = { x: 0, y: 0 }, snapped = false, replace = false;
+  let plan: Plan | null = null, planKey = '', planBp: Blueprint | null = null;
+  update(() => { S.hint = 'Click to build · Shift+click replaces roads in the way · R / Shift+R rotate · M mirror · +/− resize'; });
+  const placement = (): Placement => ({ x: at.x, y: at.y, rot: S.ic.rot, mirror: S.ic.mirror, scale: S.ic.scale });
+  const currentPlan = () => {
+    const bp = currentBlueprint(); if (!bp) return null;
+    const key = `${at.x},${at.y},${S.ic.rot},${S.ic.mirror},${S.ic.scale},${replace},${c.game.net.version}`;
+    if (key !== planKey || bp !== planBp) {
+      plan = planBlueprint(c.game.net, bp, placement(), replace); planKey = key; planBp = bp;
+      const p = plan;
+      update(() => { S.warnings = [...p.errors, ...p.warnings]; });
+    }
+    return plan;
+  };
   return {
     cursor: 'copy',
-    move(p) {
-      at = p; snapped = false;
+    move(p, e) {
+      at = p; snapped = false; replace = e.shiftKey;
       if (!S.ic.snap) return;
       const net = c.game.net, R = Math.max(40, 30 / c.r.cam.scale), hwy = (s: { type: string }) => s.type === 'motorway' || s.type === 'expressway';
       const tangent = (id: number, t: number) => { const q1 = net.pointAt(id, Math.max(0, t - 0.01)), q2 = net.pointAt(id, Math.min(1, t + 0.01)); return Math.atan2(q2.y - q1.y, q2.x - q1.x); };
@@ -376,20 +388,30 @@ function interchangeTool(c: Ctx): ToolHandler {
       at = { x: q.x, y: q.y };
       // a second highway at a clearly different angle: snap to where the two centrelines meet
       const h2 = net.nearestSeg(p.x, p.y, R * 3, (s) => hwy(s) && s.id !== h.id && Math.abs(Math.sin(tangent(s.id, 0.5) - a)) > 0.5);
+      let crossing = false;
       if (h2) {
         const o = net.pointAt(h2.id, h2.t), b2 = tangent(h2.id, h2.t), d = Math.sin(b2 - a);
         const u = ((o.x - q.x) * Math.sin(b2) - (o.y - q.y) * Math.cos(b2)) / d; // distance along the first road
         const x = { x: q.x + Math.cos(a) * u, y: q.y + Math.sin(a) * u };
-        if (Math.hypot(x.x - p.x, x.y - p.y) < R * 3) at = x;
+        if (Math.hypot(x.x - p.x, x.y - p.y) < R * 3) { at = x; crossing = true; }
       }
       // keep the player's rotation choice modulo the road direction
-      const k = Math.round((S.ic.rot - a) / (Math.PI / 2)); a += k * (Math.PI / 2);
+      const k = Math.round((S.ic.rot - a) / (Math.PI / 2));
+      const bp = currentBlueprint();
+      if (!crossing && bp && k % 2 === 0) {
+        // main road on a curve: put both main ports on the road, so the chord between them is the new main line
+        const f = fitChord(net, h.id, h.t, bp.radius * S.ic.scale);
+        if (f) { at = { x: f.x, y: f.y }; a = f.rot; }
+      }
+      a += k * (Math.PI / 2);
       S.ic.rot = a; snapped = true;
     },
-    down() {
+    down(_p, e) {
       const bp = currentBlueprint(); if (!bp) return true;
-      const { added } = placeBlueprint(c.game.net, bp, { x: at.x, y: at.y, rot: S.ic.rot, mirror: S.ic.mirror, scale: S.ic.scale });
-      commit(c, added);
+      const r = placeBlueprint(c.game.net, bp, placement(), e.shiftKey);
+      if (r.errors.length) { c.game.toast(`Can't build here: ${r.errors[0]}`, 'warn'); return true; }
+      commit(c, r.added);
+      update(() => { S.warnings = [...S.warnings, ...r.warnings]; });
       return true;
     },
     key(e) {
@@ -401,19 +423,21 @@ function interchangeTool(c: Ctx): ToolHandler {
     },
     wheel(e) { if (!e.shiftKey && !e.altKey) return false; update(() => { S.ic.rot += Math.sign(e.deltaY) * (Math.PI / 24); }); return true; },
     draw(g, scale) {
-      const bp0 = currentBlueprint(); if (!bp0) return;
-      const bp = transform(bp0, { rot: S.ic.rot, mirror: S.ic.mirror, scale: S.ic.scale });
-      g.circle(at.x, at.y, bp.radius * 0.92).stroke({ width: 1 / scale, color: snapped ? 0x7fd0ff : 0xffffff, alpha: 0.35 });
-      const byZ = [...bp.segs].sort((a, b) => (bp.nodes[a.a].z + bp.nodes[a.b].z) - (bp.nodes[b.a].z + bp.nodes[b.b].z));
-      for (const s of byZ) {
-        const A = bp.nodes[s.a], B = bp.nodes[s.b], o = (q: { x: number; y: number }) => ({ x: q.x + at.x, y: q.y + at.y });
-        const w = segWidth({ lanesF: s.props.lanesF ?? ROAD_SPECS[s.props.type].lanesF, lanesB: s.props.lanesB ?? ROAD_SPECS[s.props.type].lanesB, median: s.props.median ?? ROAD_SPECS[s.props.type].median, shoulder: s.props.shoulder ?? ROAD_SPECS[s.props.type].shoulder });
-        strokeBez(g, c, { ...o(A), z: A.z }, o(s.c1), o(s.c2), { ...o(B), z: B.z });
-        g.stroke({ width: w + 2, color: 0x05070a, alpha: 0.6 });
-        strokeBez(g, c, { ...o(A), z: A.z }, o(s.c1), o(s.c2), { ...o(B), z: B.z });
-        g.stroke({ width: w, color: ROAD_SPECS[s.props.type].color, alpha: 0.6 });
+      const pl = currentPlan(); if (!pl) return;
+      const bp = pl.bp, bad = pl.errors.length > 0, net = c.game.net, byK = new Map(bp.nodes.map((n) => [n.k, n]));
+      g.circle(at.x, at.y, bp.radius).stroke({ width: 1 / scale, color: bad ? 0xff6060 : snapped ? 0x7fd0ff : 0xffffff, alpha: 0.35 });
+      for (const id of pl.conflicts) if (net.segs.has(id)) { // roads in the way
+        const s = net.segs.get(id)!, A = net.nodes.get(s.a)!, B = net.nodes.get(s.b)!;
+        strokeBez(g, c, A, s.c1, s.c2, B); g.stroke({ width: segWidth(s) + 4, color: replace ? 0xffa040 : 0xff4040, alpha: 0.7 });
       }
-      for (const n of bp.nodes) if (n.port) g.circle(n.x + at.x, n.y + at.y, 6 / scale).fill({ color: 0x7fd0ff, alpha: 0.9 });
+      const byZ = [...bp.segs].sort((a, b) => (byK.get(a.a)!.z + byK.get(a.b)!.z) - (byK.get(b.a)!.z + byK.get(b.b)!.z));
+      for (const s of byZ) {
+        const A = byK.get(s.a)!, B = byK.get(s.b)!, d = segDefaults(s.props);
+        strokeBez(g, c, A, s.c1, s.c2, B); g.stroke({ width: segWidth(d) + 2, color: 0x05070a, alpha: 0.6 });
+        strokeBez(g, c, A, s.c1, s.c2, B); g.stroke({ width: segWidth(d), color: bad ? 0xc05050 : ROAD_SPECS[s.props.type].color, alpha: 0.6 });
+      }
+      // ports: green = joins a road, white = open end
+      for (const p of pl.ports) g.circle(p.x, Y(c, p.y, byK.get(p.k)!.z), 7 / scale).fill({ color: p.attach ? 0x60e090 : 0xffffff, alpha: 0.95 }).stroke({ width: 1.5 / scale, color: 0x05070a });
     },
   };
 }
