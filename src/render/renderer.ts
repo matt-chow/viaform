@@ -67,6 +67,11 @@ export class Renderer {
   private el!: HTMLElement;
   private pan: { x: number; y: number; cx: number; cy: number } | null = null;
   private keys = new Set<string>();
+  /** Eased zoom target, anchored at a screen point; and an eased camera flight. */
+  private zoomTo: { scale: number; sx: number; sy: number } | null = null;
+  private fly: { x: number; y: number; scale: number } | null = null;
+  /** Wheel zoom sensitivity multiplier (settings). */
+  zoomSens = +(localStorage.getItem('viaform.zoomSens') ?? 1) || 1;
   private disposed = false;
   private cleanup: (() => void)[] = [];
 
@@ -117,7 +122,12 @@ export class Renderer {
   worldToScreen(p: WPt): WPt {
     return { x: (p.x - this.cam.x) * this.cam.scale + this.el.clientWidth / 2, y: (p.y - this.cam.y) * this.cam.scale + this.el.clientHeight / 2 };
   }
-  lookAt(x: number, y: number, scale?: number) { this.cam.x = x; this.cam.y = y; if (scale) this.cam.scale = scale; }
+  lookAt(x: number, y: number, scale?: number) { this.cam.x = x; this.cam.y = y; if (scale) this.cam.scale = scale; this.fly = this.zoomTo = null; }
+  /** Glide the camera so the box fills the view. */
+  fitBox(x0: number, y0: number, x1: number, y1: number) {
+    const s = Math.min(this.el.clientWidth / Math.max(50, x1 - x0), (this.el.clientHeight - 150) / Math.max(50, y1 - y0)) * 0.9;
+    this.fly = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, scale: Math.max(0.05, Math.min(12, s)) }; this.zoomTo = null;
+  }
   invalidate() { this.seen.opts = ''; this.seen.net = -1; this.seen.edges = -1; this.seen.transit = -1; this.seen.sel = ''; }
 
   private bindInput() {
@@ -131,6 +141,7 @@ export class Renderer {
     const move = (e: PointerEvent) => {
       const p = this.screenToWorld(e.clientX, e.clientY); this.mouse = p;
       if (this.pan) {
+        this.fly = null;
         this.cam.x = Math.max(0, Math.min(size, this.pan.cx - (e.clientX - this.pan.x) / this.cam.scale));
         this.cam.y = Math.max(0, Math.min(size, this.pan.cy - (e.clientY - this.pan.y) / this.cam.scale));
         return;
@@ -145,10 +156,12 @@ export class Renderer {
       e.preventDefault();
       const p = this.screenToWorld(e.clientX, e.clientY);
       if (this.tool?.wheel?.(e, p)) return;
-      const k = Math.exp(-e.deltaY * 0.0015), ns = Math.max(0.05, Math.min(12, this.cam.scale * k));
-      // keep the point under the cursor fixed
-      this.cam.x = p.x - (p.x - this.cam.x) * (this.cam.scale / ns); this.cam.y = p.y - (p.y - this.cam.y) * (this.cam.scale / ns);
-      this.cam.scale = ns;
+      void p;
+      // pixel deltas vary by device; clamp a single notch so trackpads and wheels feel alike
+      const dy = Math.max(-120, Math.min(120, e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY));
+      const r = this.el.getBoundingClientRect(), from = this.zoomTo?.scale ?? this.cam.scale;
+      this.zoomTo = { scale: Math.max(0.05, Math.min(12, from * Math.exp(-dy * 0.0022 * this.zoomSens))), sx: e.clientX - r.left, sy: e.clientY - r.top };
+      this.fly = null;
     };
     const kd = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.closest?.('input,textarea,select')) return;
@@ -167,6 +180,19 @@ export class Renderer {
   // ------------------------------------------------------------------ frame
   private frame() {
     const g = this.game, dt = this.app.ticker.deltaMS / 1000, c = this.cam;
+    const ease = 1 - Math.exp(-dt * 16);
+    if (this.zoomTo) { // the world point under the cursor stays put while the scale eases in log space
+      const z = this.zoomTo, W = this.el.clientWidth / 2, H = this.el.clientHeight / 2;
+      const wx = (z.sx - W) / c.scale + c.x, wy = (z.sy - H) / c.scale + c.y;
+      const ns = Math.abs(Math.log(z.scale / c.scale)) < 0.003 ? z.scale : c.scale * Math.pow(z.scale / c.scale, ease);
+      c.x = wx - (z.sx - W) / ns; c.y = wy - (z.sy - H) / ns; c.scale = ns;
+      if (ns === z.scale) this.zoomTo = null;
+    }
+    if (this.fly) {
+      const f = this.fly, e2 = 1 - Math.exp(-dt * 5);
+      c.x += (f.x - c.x) * e2; c.y += (f.y - c.y) * e2; c.scale *= Math.pow(f.scale / c.scale, e2);
+      if (Math.hypot(f.x - c.x, f.y - c.y) * c.scale < 0.5 && Math.abs(Math.log(f.scale / c.scale)) < 0.003) { c.x = f.x; c.y = f.y; c.scale = f.scale; this.fly = null; }
+    }
     const sp = 700 * dt / Math.sqrt(c.scale), k = this.keys;
     if (k.has('w') || k.has('arrowup')) c.y -= sp; if (k.has('s') || k.has('arrowdown')) c.y += sp;
     if (k.has('a') || k.has('arrowleft')) c.x -= sp; if (k.has('d') || k.has('arrowright')) c.x += sp;

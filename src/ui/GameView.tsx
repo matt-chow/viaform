@@ -77,6 +77,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const t = TOOL_KEYS[e.key]; if (t) { setTool(t); return; }
       if (e.key === ' ') { e.preventDefault(); const sp = ctx.game.status?.speed ?? 1; ctx.game.setSpeed(sp ? 0 : 1); }
+      if (e.key === 'Home') { const W = ctx.game.world; ctx.r.fitBox(0, 0, W.size, W.size); return; }
       if (k === 'e') { ctx.r.view.exploded = !ctx.r.view.exploded; force(); }
     };
     addEventListener('keydown', kd);
@@ -104,6 +105,15 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
           <span className="stat" title="Population / jobs">👥 {(st?.pop ?? 0).toLocaleString()} · ⚒ {(st?.jobs ?? 0).toLocaleString()}</span>
           {st && session.mode !== 'lab' && <Demand d={st.demand} />}
           <span className="grow" />
+          <select className="goto" aria-label="Go to" value="" onChange={(e) => {
+            const v = e.target.value, W = game.world;
+            if (v === 'all') ctx.r.fitBox(0, 0, W.size, W.size);
+            else { const m = W.munis[+v]; if (m) { ctx.r.fitBox(m.x - 900, m.y - 900, m.x + 900, m.y + 900); update(() => { S.sel = { kind: 'muni', id: +v }; }); } }
+          }}>
+            <option value="" disabled>Go to…</option>
+            <option value="all">Whole region (Home)</option>
+            {game.world.munis.map((m, i) => <option key={m.id} value={i}>{m.name}</option>)}
+          </select>
           <div className="speeds" role="group" aria-label="Simulation speed">
             {['❚❚', '▶', '▶▶', '▶▶▶'].map((l, i) => <button key={i} aria-pressed={st?.speed === i} className={st?.speed === i ? 'on' : ''} onClick={() => game.setSpeed(i)}>{l}</button>)}
           </div>
@@ -212,6 +222,7 @@ function ViewControls({ ctx, onChange }: { ctx: Ctx; onChange: () => void }) {
       <label>Layer <select value={v.layer ?? ''} onChange={(e) => set(() => { v.layer = e.target.value === '' ? null : +e.target.value; })}>
         <option value="">All</option>{LAYERS.map((l, i) => <option key={i} value={i}>{l}</option>)}
       </select></label>
+      <label>Zoom speed <input type="range" min={0.3} max={2.5} step={0.1} defaultValue={ctx.r.zoomSens} onChange={(e) => { ctx.r.zoomSens = +e.target.value; localStorage.setItem('viaform.zoomSens', e.target.value); }} /></label>
       <label className="check"><input type="checkbox" checked={v.elevColor} onChange={(e) => set(() => { v.elevColor = e.target.checked; })} /> Height colours</label>
       <label className="check"><input type="checkbox" checked={v.exploded} onChange={(e) => set(() => { v.exploded = e.target.checked; })} /> Exploded (E)</label>
       {v.overlay !== 'none' && <div className="legend"><span>low</span><i /><span>high</span></div>}
