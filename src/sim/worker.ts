@@ -30,6 +30,7 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
       sendEdges();
       break;
     case 'paint': sim.paint(m.cells, m.zone, m.density); break;
+    case 'terrain': sim.editTerrain(m.edits); break;
     case 'transit': sim.setTransit(m.transit); break;
     case 'speed': speed = m.speed; break;
     case 'settings': sim.settings = m.settings; break;

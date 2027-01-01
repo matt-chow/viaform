@@ -1,6 +1,6 @@
 // Simulation orchestrator (runs inside the worker): demand, mode choice, development,
 // transit, economy, incidents and laboratory stress tests on top of the traffic engine.
-import { generate, CELL, isWater, heightAt, type World } from '../game/world';
+import { generate, CELL, isWater, heightAt, applyTerrainEdit, type TerrainEdit, type World } from '../game/world';
 import { Network } from '../game/network';
 import { Rng } from '../game/rng';
 import { ROAD_SPECS } from '../game/roads';
@@ -42,6 +42,7 @@ export interface SimSave {
   version: 1; seed: number; mode: GameMode; time: number; money: number;
   net: NetData; transit: TransitData; zoneType: Uint8Array; zoneDensity: Uint8Array; level: Uint8Array;
   gateways: number[]; history: HistEntry[]; settings: SimSettings; milestones: number; labResults: LabResult[];
+  terrain?: TerrainEdit[]; // optional: older saves have none
 }
 
 interface RouteRun { route: BusRoute; dir: 0 | 1; stops: number[]; path: number[]; stopPi: number[]; stopFrac: number[]; ivt: number[]; waiting: Float32Array }
@@ -104,7 +105,11 @@ export class Simulation {
   }
 
   // ---------------------------------------------------------------- setup
+  terrain: TerrainEdit[] = [];
+  editTerrain(edits: TerrainEdit[]) { for (const e of edits) applyTerrainEdit(this.world, e); this.terrain.push(...edits); }
+
   init(seed: number, mode: GameMode, save?: SimSave) {
+    this.terrain = [];
     const { world, start } = generate(seed, mode);
     this.world = world; this.mode = mode;
     this.rng = new Rng(seed * 7 + 3);
@@ -112,6 +117,7 @@ export class Simulation {
       this.net = Network.from(save.net); this.zoneType = save.zoneType; this.zoneDensity = save.zoneDensity; this.level = save.level;
       this.gateways = save.gateways; this.time = save.time; this.money = save.money; this.history = save.history;
       this.settings = save.settings; this.milestones = save.milestones; this.transit = save.transit; this.labResults = save.labResults ?? [];
+      this.terrain = save.terrain ?? []; for (const e of this.terrain) applyTerrainEdit(world, e);
     } else {
       this.net = start.net; this.zoneType = start.zoneType; this.zoneDensity = start.zoneDensity; this.level = start.level;
       this.gateways = start.gateways; this.time = 7 * HOUR; this.money = START_MONEY;
@@ -717,7 +723,7 @@ export class Simulation {
     return {
       version: 1, seed: this.world.seed, mode: this.mode, time: this.time, money: this.money, net: this.net.toData(), transit: this.transit,
       zoneType: this.zoneType, zoneDensity: this.zoneDensity, level: this.level, gateways: this.gateways, history: this.history,
-      settings: this.settings, milestones: this.milestones, labResults: this.labResults,
+      settings: this.settings, milestones: this.milestones, labResults: this.labResults, terrain: this.terrain,
     };
   }
 }

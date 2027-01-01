@@ -1,11 +1,13 @@
 // Messages between the UI thread and the simulation worker.
 import type { GameMode, NetData, TransitData } from '../game/types';
+import type { TerrainEdit } from '../game/world';
 import type { HistEntry, LabResult, MuniStat, SimSave, SimSettings } from './sim';
 
 export type ToWorker =
   | { type: 'init'; seed: number; mode: GameMode; save?: SimSave }
   | { type: 'net'; net: NetData; cost: number }
   | { type: 'paint'; cells: number[]; zone: number; density: number }
+  | { type: 'terrain'; edits: TerrainEdit[] }
   | { type: 'transit'; transit: TransitData }
   | { type: 'speed'; speed: number }
   | { type: 'settings'; settings: SimSettings }

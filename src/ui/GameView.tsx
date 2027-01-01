@@ -27,6 +27,7 @@ const CATS: { id: ToolName; label: string; key: string; icon: string; tip: strin
   { id: 'zone', label: 'Zoning', key: '5', icon: '▦', tip: 'Paint residential, commercial, industrial and office zones' },
   { id: 'transit', label: 'Transit', key: '6', icon: '◉', tip: 'Bus stops and routes' },
   { id: 'traffic', label: 'Traffic', key: '8', icon: '⊞', tip: 'Junction control, signal timing and lane connections' },
+  { id: 'terrain', label: 'Terrain', key: '9', icon: '⛰', tip: 'Raise, lower and flatten the ground' },
   { id: 'bulldoze', label: 'Demolish', key: '4', icon: '✕', tip: 'Remove roads and stops' },
 ];
 const TOOL_KEYS: Record<string, ToolName> = { ...Object.fromEntries(CATS.map((c) => [c.key, c.id])), '7': 'capture', u: 'upgrade' };
@@ -160,6 +161,7 @@ function SubBar({ ctx, setTool }: { ctx: Ctx; setTool: (t: ToolName) => void }) 
         { key: 'cap', label: 'Capture blueprint (7)', on: S.tool === 'capture', pick: () => setTool('capture') }];
       break;
     case 'zone': items = ZONE_NAMES.map((n, i) => ({ key: n, label: n, on: S.zone.zone === i, color: i ? hex(ZONE_COLORS[i]) : '#888', pick: () => update(() => { S.zone.zone = i; }) })); break;
+    case 'terrain': items = (['raise', 'lower', 'flatten'] as const).map((m) => ({ key: m, label: m[0].toUpperCase() + m.slice(1), on: S.terrain.mode === m, pick: () => update(() => { S.terrain.mode = m; }) })); break;
     case 'transit': items = [
       { key: 'stop', label: 'Place stops', on: S.transit.mode === 'stop', pick: () => update(() => { S.transit.mode = 'stop'; S.transit.draft = []; }) },
       { key: 'route', label: 'Draw route', on: S.transit.mode === 'route', pick: () => update(() => { S.transit.mode = 'route'; }) }]; break;
@@ -268,6 +270,12 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
         <div className="chips">{['Low', 'Medium', 'High'].map((n, i) => <button key={n} className={S.zone.density === i ? 'chip on' : 'chip'} onClick={() => update(() => { S.zone.density = i; })}>{n} density</button>)}</div>
         <Num label="Brush" value={S.zone.radius} min={0} max={12} onChange={(v) => update(() => { S.zone.radius = v; })} />
         <p className="small">Buildings grow only near roads and when there is demand.</p>
+      </div>
+    );
+    case 'terrain': return (
+      <div className="toolopts panel">
+        <Num label="Brush radius" value={S.terrain.r} min={40} max={600} step={40} onChange={(v) => update(() => { S.terrain.r = v; })} />
+        <p className="small">Flatten levels to the height where you start dragging. Ground below 0 m becomes water. Terrain edits are saved but can't be undone.</p>
       </div>
     );
     case 'transit': return (

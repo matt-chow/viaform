@@ -63,7 +63,7 @@ export class Renderer {
   private roadChunks = new Map<number, RoadChunk>();
   private bldChunks = new Map<number, BldChunk>();
   private prevCells: { z: Uint8Array; l: Uint8Array } | null = null;
-  private seen = { net: -1, cells: -1, edges: -1, transit: -1, opts: '', labels: -1, sel: '' };
+  private seen = { net: -1, cells: -1, edges: -1, transit: -1, opts: '', labels: -1, sel: '', terrain: 0 };
   private el!: HTMLElement;
   private pan: { x: number; y: number; cx: number; cy: number } | null = null;
   private keys = new Set<string>();
@@ -204,6 +204,11 @@ export class Renderer {
     const ok = `${opts.scale}|${opts.elevColor}|${opts.exploded}|${opts.markings}`;
     if (ok !== this.seen.opts) { this.seen.opts = ok; for (const ch of this.roadChunks.values()) ch.sig = ''; this.seen.net = -1; this.seen.labels = -1; }
     if (this.seen.net !== g.net.version) { this.seen.net = g.net.version; this.buildRoads(opts); this.seen.edges = -1; this.seen.transit = -1; this.seen.sel = ''; }
+    if (this.seen.terrain !== g.terrainVer) { // the ground was reshaped: redraw the relief
+      this.seen.terrain = g.terrainVer;
+      const old = this.terrain.texture; this.terrain.texture = Texture.from(terrainCanvas(g.world).canvas); old.destroy(true);
+      // shortcut: the 3D scene keeps the terrain it was built with until the region is reopened
+    }
     if (this.seen.cells !== g.cellsVer) { this.seen.cells = g.cellsVer; this.buildCells(); }
     const ea = g.edges?.at ?? 0;
     if (this.seen.edges !== ea) { this.seen.edges = ea; this.drawOverlay(); }

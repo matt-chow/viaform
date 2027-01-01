@@ -6,7 +6,7 @@ import { advisories, buildRoad, controls, smoothControls, upgradeSeg, type Ancho
 import { bez, nearestOnPoly, sampleBezier, type V2 } from '../game/geom';
 import { ROAD_SPECS, segWidth } from '../game/roads';
 import { segCost } from '../game/costs';
-import { CELL, isWater } from '../game/world';
+import { CELL, applyTerrainEdit, heightAt, isWater, type TerrainEdit } from '../game/world';
 import { fitChord, placeBlueprint, planBlueprint, type Blueprint, type Placement, type Plan } from '../game/blueprint';
 import { makePreset } from '../game/presets';
 import { ZONE_COLORS } from '../game/types';
@@ -96,6 +96,36 @@ const roadProps = (): SegProps => {
   const R = S.road, one = R.oneWay;
   return { type: R.type, lanesF: R.lanesF, lanesB: one ? 0 : R.lanesB, ...(one ? { median: 0 } : {}) };
 };
+
+/** Raise, lower or flatten the ground with a round brush. Dabs go to the sim on release. */
+function terrainTool(c: Ctx): ToolHandler {
+  let at: WPt | null = null, last: WPt | null = null, flat: number | undefined, dabs: TerrainEdit[] = [];
+  update(() => { S.hint = 'Drag to reshape the ground · [ ] brush size · terrain edits are not undoable'; S.readout = null; });
+  const dab = (p: WPt) => {
+    const T = S.terrain, e: TerrainEdit = { x: Math.round(p.x), y: Math.round(p.y), r: T.r, dz: T.mode === 'lower' ? -3 : T.mode === 'raise' ? 3 : 0, ...(T.mode === 'flatten' ? { flat } : {}) };
+    applyTerrainEdit(c.game.world, e); dabs.push(e); last = p;
+  };
+  return {
+    cursor: 'crosshair',
+    down(p) { dabs = []; flat = heightAt(c.game.world, p.x, p.y); dab(p); return true; },
+    move(p) {
+      at = p;
+      if (last && Math.hypot(p.x - last.x, p.y - last.y) > S.terrain.r * 0.3) dab(p);
+      S.readout = { lines: [`ground ${heightAt(c.game.world, p.x, p.y).toFixed(1)} m`, `${S.terrain.mode} · r ${S.terrain.r} m`], state: 'ok' };
+    },
+    up() {
+      if (!last) return; last = null;
+      // the local heightmap already has the dabs; send them to the sim and redraw the relief
+      const edits = dabs; dabs = [];
+      c.game.editTerrain(edits, true);
+    },
+    key(e) {
+      if (e.key === '[' || e.key === ']') { update(() => { S.terrain.r = Math.max(40, Math.min(600, S.terrain.r + (e.key === ']' ? 40 : -40))); }); return true; }
+      return false;
+    },
+    draw(g, scale) { if (at) g.circle(at.x, at.y, S.terrain.r).stroke({ width: 1.5 / scale, color: S.terrain.mode === 'lower' ? 0x7fb0ff : S.terrain.mode === 'raise' ? 0xffd080 : 0xffffff, alpha: 0.8 }); },
+  };
+}
 
 /** Drag over roads to give them the current type and lanes, in place. */
 function upgradeTool(c: Ctx): ToolHandler {
@@ -526,6 +556,7 @@ export function makeTool(name: ToolName, c: Ctx): ToolHandler {
     case 'capture': return captureTool(c);
     case 'traffic': return trafficTool(c);
     case 'upgrade': return upgradeTool(c);
+    case 'terrain': return terrainTool(c);
     default: return selectTool(c);
   }
 }

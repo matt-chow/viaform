@@ -24,6 +24,24 @@ export function heightAt(w: World, x: number, y: number): number {
   return a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
 }
 
+/** One terrain brush dab: raise/lower by dz, or (with flat) pull towards that height. Smooth falloff to radius r. */
+export interface TerrainEdit { x: number; y: number; r: number; dz: number; flat?: number }
+
+export function applyTerrainEdit(w: World, e: TerrainEdit) {
+  const n = w.hw, i0 = Math.max(0, Math.floor((e.x - e.r) / HRES)), i1 = Math.min(n - 1, Math.ceil((e.x + e.r) / HRES));
+  const j0 = Math.max(0, Math.floor((e.y - e.r) / HRES)), j1 = Math.min(n - 1, Math.ceil((e.y + e.r) / HRES));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const d = Math.hypot(i * HRES - e.x, j * HRES - e.y) / e.r; if (d >= 1) continue;
+    const k = 1 - d * d * (3 - 2 * d), h = w.height[j * n + i]; // smoothstep falloff
+    w.height[j * n + i] = e.flat === undefined ? h + e.dz * k : h + (e.flat - h) * Math.min(1, k * 0.5);
+  }
+  // water follows the new heights under the brush
+  const c0 = Math.max(0, Math.floor((e.x - e.r) / CELL)), c1 = Math.min(w.cw - 1, Math.floor((e.x + e.r) / CELL));
+  const r0 = Math.max(0, Math.floor((e.y - e.r) / CELL)), r1 = Math.min(w.cw - 1, Math.floor((e.y + e.r) / CELL));
+  for (let cy = r0; cy <= r1; cy++) for (let cx = c0; cx <= c1; cx++) w.water[cy * w.cw + cx] = heightAt(w, cx * CELL + CELL / 2, cy * CELL + CELL / 2) < 0 ? 1 : 0;
+  // shortcut: rivers are generated paths, not re-derived from edited terrain; lowering a riverbank doesn't move the river
+}
+
 export function isWater(w: World, x: number, y: number) {
   const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
   if (cx < 0 || cy < 0 || cx >= w.cw || cy >= w.cw) return false;

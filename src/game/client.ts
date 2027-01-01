@@ -1,6 +1,6 @@
 // UI-thread game state: owns the editable network, talks to the simulation worker,
 // prices edits, keeps undo history and automatic highway numbering.
-import { generate, isWater, type World } from './world';
+import { applyTerrainEdit, generate, isWater, type TerrainEdit, type World } from './world';
 import { Network } from './network';
 import { segCost } from './costs';
 import { LaneGraph } from './lanegraph';
@@ -73,6 +73,7 @@ export class Game {
   constructor(seed: number, mode: GameMode, slot: string, name: string, save?: SimSave) {
     this.seed = seed; this.mode = mode; this.slot = slot; this.name = name;
     this.world = generate(seed, mode).world; // terrain only; roads and zones come from the worker
+    for (const e of save?.terrain ?? []) applyTerrainEdit(this.world, e);
     this.worker = new Worker(new URL('../sim/worker.ts', import.meta.url), { type: 'module' });
     this.worker.onmessage = (ev: MessageEvent<FromWorker>) => this.onMsg(ev.data);
     this.worker.onerror = (e) => this.toast(`Simulation error: ${e.message}`, 'warn');
@@ -201,6 +202,14 @@ export class Game {
   }
 
   setTransit(t: TransitData) { this.transit = t; this.cacheStops(); this.transitVer++; this.post({ type: 'transit', transit: t }); this.emit(); }
+
+  terrainVer = 0;
+  /** Reshape the ground (applied here at once, in the sim in one message). Bumps terrainVer for the renderer. */
+  editTerrain(edits: TerrainEdit[], appliedLocally = false) {
+    if (!edits.length) return;
+    if (!appliedLocally) for (const e of edits) applyTerrainEdit(this.world, e);
+    this.post({ type: 'terrain', edits }); this.costs.clear(); this.terrainVer++; this.emit();
+  }
 
   paint(cells: number[], zone: number, density: number) {
     for (const i of cells) if (!this.world.water[i]) { if (this.zoneType[i] !== zone) this.level[i] = 0; this.zoneType[i] = zone; this.zoneDensity[i] = density; }
