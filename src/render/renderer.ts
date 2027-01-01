@@ -10,6 +10,7 @@ import { offsetPts } from '../game/geom';
 import { ZONE_COLORS, edgeDir, edgeSeg } from '../game/types';
 import { TAZ } from '../sim/sim';
 import { terrainCanvas } from './terrain';
+import type { Scene3D } from './scene3d';
 import { EXPLODE, LEVELS, drawSeg, levelOf, type LevelG, type RoadOpts } from './roads';
 
 export type Overlay = 'none' | 'congestion' | 'speed' | 'capacity' | 'volume' | 'demand' | 'access' | 'ridership' | 'freight';
@@ -47,6 +48,9 @@ export class Renderer {
   tool: ToolHandler | null = null;
   mouse: WPt = { x: 0, y: 0 };
   onHover?: (p: WPt) => void;
+  gfx: 'fast' | 'realistic' = 'fast';
+  private s3d: Scene3D | null = null;
+  private terrain!: Sprite;
   private game!: Game;
   private root = new Container();
   private zoneTint = new Container(); private buildings = new Container();
@@ -68,12 +72,14 @@ export class Renderer {
 
   async init(el: HTMLElement, game: Game) {
     this.el = el; this.game = game;
-    await this.app.init({ resizeTo: el, background: BG, antialias: true, resolution: Math.min(2, devicePixelRatio), autoDensity: true });
+    el.style.background = '#' + BG.toString(16).padStart(6, '0'); // Pixi stays transparent so the 3D view can show through
+    await this.app.init({ resizeTo: el, backgroundAlpha: 0, antialias: true, resolution: Math.min(2, devicePixelRatio), autoDensity: true });
     if (this.disposed) { this.app.destroy(true); return; }
     el.appendChild(this.app.canvas);
     const W = game.world;
     const { canvas, res } = terrainCanvas(W);
     const terrain = new Sprite(Texture.from(canvas)); terrain.scale.set(res);
+    this.terrain = terrain; this.app.canvas.style.position = 'relative'; // stays above the 3D canvas
     this.root.addChild(terrain, this.zoneTint, this.buildings);
     for (let l = 0; l < LEVELS; l++) {
       const set = [new Container(), new Container(), new Container(), new Container()];
@@ -100,6 +106,7 @@ export class Renderer {
   destroy() {
     this.disposed = true;
     for (const f of this.cleanup) f();
+    this.s3d?.dispose();
     if (this.app.renderer) this.app.destroy(true, { children: true });
   }
 
@@ -187,6 +194,23 @@ export class Renderer {
     this.preview.clear();
     this.tool?.draw?.(this.preview, c.scale);
     this.zoneTint.alpha = this.view.zoning ? 0.55 : 0.13;
+    this.zoneTint.visible = this.gfx === 'fast' || this.view.zoning;
+    if (this.gfx === 'realistic') this.s3d?.frame(c, this.el.clientWidth, this.el.clientHeight);
+  }
+
+  /** Fast: the flat Pixi map. Realistic: a three.js scene under a transparent Pixi layer of overlays, tools and labels. */
+  async setGraphics(mode: 'fast' | 'realistic') {
+    this.gfx = mode;
+    const real = mode === 'realistic';
+    if (real && !this.s3d) {
+      const { Scene3D } = await import('./scene3d'); // three.js loads only when first asked for
+      if (this.disposed || this.gfx !== 'realistic') return;
+      this.s3d = new Scene3D(this.game); this.el.prepend(this.s3d.canvas);
+    }
+    if (this.s3d) this.s3d.canvas.style.display = real ? 'block' : 'none';
+    this.terrain.visible = this.buildings.visible = !real;
+    this.lv.forEach((set, l) => { if (l > 0) for (const c of set) c.visible = !real; }); // tunnels keep their dashed outline
+    this.veh.forEach((c, i) => { c.visible = !real || i === 0; });
   }
 
   private layerAlpha() {
