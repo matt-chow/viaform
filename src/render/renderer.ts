@@ -39,7 +39,22 @@ export function ramp(t: number): number { // green → amber → red → deep re
 }
 
 interface RoadChunk { sig: string; g: Map<number, LevelG> }
-interface BldChunk { tint: Graphics; bld: Graphics }
+interface BldChunk { tint: Graphics; bld: Graphics; det: Graphics } // det: roof detail and trees, close zoom only
+
+/** Blend a colour towards the map background (k = 1 keeps it). */
+function shade(base: number, k: number) {
+  k = Math.min(1, k);
+  return (((((base >> 16) & 255) * k + 24 * (1 - k)) | 0) << 16) | (((((base >> 8) & 255) * k + 29 * (1 - k)) | 0) << 8) | (((base & 255) * k + 34 * (1 - k)) | 0);
+}
+
+/** A few tree crowns scattered in one cell. */
+function trees(g: Graphics, X: number, Y: number, h: number, h2: number, count: number) {
+  for (let t = 0; t < count; t++) {
+    const u = (h * 7.3 + t * 0.618) % 1, v = (h2 * 5.1 + t * 0.382) % 1;
+    g.circle(X + 3 + u * (CELL - 6), Y + 3 + v * (CELL - 6), 2 + ((u + v) % 1) * 1.6);
+  }
+  g.fill({ color: 0x2f5a3a, alpha: 0.9 });
+}
 
 export class Renderer {
   app = new Application();
@@ -261,7 +276,7 @@ export class Renderer {
     const c = this.cam, hw = this.el.clientWidth / 2 / c.scale + 400, hh = this.el.clientHeight / 2 / c.scale + 400;
     const vis = (key: number) => { const cx = Math.floor(key / 1000) * CH, cy = (key % 1000) * CH; return cx + CH > c.x - hw && cx < c.x + hw && cy + CH > c.y - hh && cy < c.y + hh; };
     for (const [key, ch] of this.roadChunks) { const v = vis(key); for (const lg of ch.g.values()) for (const gr of lg) gr.visible = v; }
-    for (const [key, ch] of this.bldChunks) { const v = vis(key); ch.tint.visible = v; ch.bld.visible = v && c.scale > 0.08; }
+    for (const [key, ch] of this.bldChunks) { const v = vis(key); ch.tint.visible = v; ch.bld.visible = v && c.scale > 0.08; ch.det.visible = v && c.scale > 0.5; }
   }
 
   // ------------------------------------------------------------------ roads
@@ -303,21 +318,43 @@ export class Renderer {
       }
       if (!dirty) continue;
       let ch = this.bldChunks.get(key);
-      if (!ch) { ch = { tint: new Graphics(), bld: new Graphics() }; this.zoneTint.addChild(ch.tint); this.buildings.addChild(ch.bld); this.bldChunks.set(key, ch); }
-      ch.tint.clear(); ch.bld.clear();
+      if (!ch) { ch = { tint: new Graphics(), bld: new Graphics(), det: new Graphics() }; this.zoneTint.addChild(ch.tint); this.buildings.addChild(ch.bld, ch.det); this.bldChunks.set(key, ch); }
+      ch.tint.clear(); ch.bld.clear(); ch.det.clear();
       for (let y = by * n; y < Math.min(cw, by * n + n); y++) for (let x = bx * n; x < Math.min(cw, bx * n + n); x++) {
-        const i = y * cw + x, z = zt[i];
-        if (!z) continue;
-        ch.tint.rect(x * CELL, y * CELL, CELL, CELL).fill(ZONE_COLORS[z]);
-        const L = lvl[i]; if (!L) continue;
+        const i = y * cw + x, z = zt[i], X = x * CELL, Y = y * CELL;
         const h = hash2(x, y, W.seed), h2 = hash2(y, x, W.seed + 1);
-        const size = Math.min(CELL - 3, [0, 8, 12, 16, 18][Math.min(4, L)] + h * 3);
-        const ox = x * CELL + 1.5 + (CELL - 3 - size) * h2, oy = y * CELL + 1.5 + (CELL - 3 - size) * h;
+        if (!z) { if (W.forest[i] && !W.water[i]) trees(ch.det, X, Y, h, h2, 2 + ((h * 3) | 0)); continue; }
+        ch.tint.rect(X, Y, CELL, CELL).fill(ZONE_COLORS[z]);
+        const L = lvl[i]; if (!L) continue;
         const base = ZONE_COLORS[z], k = 0.35 + Math.min(4, L) * 0.08;
-        const col = (((((base >> 16) & 255) * k + 24 * (1 - k)) | 0) << 16) | (((((base >> 8) & 255) * k + 29 * (1 - k)) | 0) << 8) | (((base & 255) * k + 34 * (1 - k)) | 0);
-        if (L === 1 && z === 1 && h > 0.45) { // two houses
-          ch.bld.rect(x * CELL + 2, y * CELL + 2, 7, 7).rect(x * CELL + 11, y * CELL + 10, 7, 7).fill(col);
-        } else ch.bld.rect(ox, oy, size, size * (0.75 + h2 * 0.25)).fill(col);
+        const col = shade(base, k), roof = shade(base, k + 0.18), dark = 0x181c21;
+        const size = Math.min(CELL - 3, [0, 8, 12, 16, 18][Math.min(4, L)] + h * 3);
+        const ox = X + 1.5 + (CELL - 3 - size) * h2, oy = Y + 1.5 + (CELL - 3 - size) * h;
+        switch (z) {
+          case 1: // residential: houses, then terraces, then courtyard blocks
+            if (L === 1 && h > 0.45) { ch.bld.rect(X + 2, Y + 2, 7, 7).rect(X + 11, Y + 10, 7, 7).fill(col); ch.det.moveTo(X + 2, Y + 5.5).lineTo(X + 9, Y + 5.5).moveTo(X + 11, Y + 13.5).lineTo(X + 18, Y + 13.5).stroke({ width: 0.6, color: roof }); }
+            else if (L >= 3) { ch.bld.rect(X + 1.5, Y + 1.5, CELL - 3, CELL - 3).fill(col); ch.bld.rect(X + 6, Y + 6, CELL - 12, CELL - 12).fill(dark); }
+            else { ch.bld.rect(ox, oy, size, size * 0.8).fill(col); ch.det.moveTo(ox, oy + size * 0.4).lineTo(ox + size, oy + size * 0.4).stroke({ width: 0.6, color: roof }); }
+            break;
+          case 2: // commercial: broad shopfronts
+            ch.bld.rect(X + 1.5, Y + 1.5 + h * 4, CELL - 3, Math.max(8, size * 0.7)).fill(col);
+            ch.det.rect(X + 3, Y + 3 + h * 4, CELL - 6, 1.2).fill(roof);
+            break;
+          case 3: // industrial: long sheds with roof ribs, the odd tank
+            ch.bld.rect(X + 1, Y + 2 + h2 * 3, CELL - 2, CELL * 0.55).fill(col);
+            for (let r = 1; r < 4; r++) ch.det.moveTo(X + (CELL * r) / 4, Y + 3 + h2 * 3).lineTo(X + (CELL * r) / 4, Y + 1 + h2 * 3 + CELL * 0.55).stroke({ width: 0.5, color: roof });
+            if (h > 0.6) ch.bld.circle(X + CELL * 0.75, Y + CELL * 0.82, 2.6).fill(roof);
+            break;
+          case 4: // office: towers with rooftop plant
+            ch.bld.rect(ox, oy, size, size).fill(col);
+            if (L >= 2) ch.det.rect(ox + size * 0.3, oy + size * 0.3, size * 0.4, size * 0.4).fill(roof);
+            break;
+          case 6: // civic: parks with trees, or a building round a courtyard
+            if (h < 0.5) { ch.bld.rect(X + 1, Y + 1, CELL - 2, CELL - 2).fill(0x2c4a33); trees(ch.det, X, Y, h, h2, 3); }
+            else { ch.bld.rect(X + 2, Y + 2, CELL - 4, CELL - 4).fill(col); ch.bld.rect(X + 7, Y + 7, CELL - 14, CELL - 14).fill(roof); }
+            break;
+          default: ch.bld.rect(ox, oy, size, size * (0.75 + h2 * 0.25)).fill(col);
+        }
       }
     }
     this.prevCells = { z: zt.slice(), l: lvl.slice() };
