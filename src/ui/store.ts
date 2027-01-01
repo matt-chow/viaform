@@ -4,7 +4,7 @@ import type { RoadType } from '../game/types';
 import type { Blueprint } from '../game/blueprint';
 import { DEFAULT_PRESET_OPTS, type PresetName, type PresetOpts } from '../game/presets';
 
-export type ToolName = 'select' | 'road' | 'bulldoze' | 'zone' | 'transit' | 'interchange' | 'capture';
+export type ToolName = 'select' | 'road' | 'bulldoze' | 'zone' | 'transit' | 'interchange' | 'capture' | 'traffic';
 export type Sel = { kind: 'seg'; id: number } | { kind: 'node'; id: number } | { kind: 'stop'; id: number } | { kind: 'route'; id: number } | { kind: 'muni'; id: number } | null;
 
 export const S = {
@@ -20,9 +20,20 @@ export const S = {
   ver: 0,
 };
 
+// tool settings survive reloads
+const KEY = 'viaform.ui', store = typeof localStorage !== 'undefined' ? localStorage : null;
+try {
+  const saved = JSON.parse(store?.getItem(KEY) ?? 'null');
+  if (saved) { Object.assign(S.road, saved.road); Object.assign(S.zone, saved.zone); Object.assign(S.ic, saved.ic, { bp: null }); if (!S.ic.preset) S.ic.preset = 'diamond'; }
+} catch { /* bad saved settings: keep defaults */ }
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+
 const subs = new Set<() => void>();
 /** Mutate S inside f, then re-render subscribers. */
-export function update(f?: () => void) { f?.(); S.ver++; for (const s of subs) s(); }
+export function update(f?: () => void) {
+  f?.(); S.ver++; for (const s of subs) s();
+  if (store) { clearTimeout(saveTimer); saveTimer = setTimeout(() => store.setItem(KEY, JSON.stringify({ road: S.road, zone: S.zone, ic: { ...S.ic, bp: null } })), 500); }
+}
 export function useStore() {
   return useSyncExternalStore((cb) => { subs.add(cb); return () => { subs.delete(cb); }; }, () => S.ver);
 }

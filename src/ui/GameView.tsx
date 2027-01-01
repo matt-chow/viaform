@@ -19,15 +19,17 @@ export const clock = (t: number) => {
   return `Day ${d} · ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 };
 
-const TOOLS: { id: ToolName; label: string; key: string; icon: string }[] = [
-  { id: 'select', label: 'Select & edit', key: '1', icon: '↖' },
-  { id: 'road', label: 'Build road', key: '2', icon: '╱' },
-  { id: 'interchange', label: 'Interchanges & blueprints', key: '3', icon: '✣' },
-  { id: 'bulldoze', label: 'Bulldoze', key: '4', icon: '✕' },
-  { id: 'zone', label: 'Zoning', key: '5', icon: '▦' },
-  { id: 'transit', label: 'Transit', key: '6', icon: '◉' },
-  { id: 'capture', label: 'Capture blueprint', key: '7', icon: '⬚' },
+/** Bottom toolbar: each category is one tool; its sub-options sit in a strip above the bar. */
+const CATS: { id: ToolName; label: string; key: string; icon: string; tip: string }[] = [
+  { id: 'select', label: 'Select', key: '1', icon: '↖', tip: 'Inspect and edit roads, junctions and stops' },
+  { id: 'road', label: 'Roads', key: '2', icon: '╱', tip: 'Draw roads, ramps, bridges and tunnels' },
+  { id: 'interchange', label: 'Interchanges', key: '3', icon: '✣', tip: 'Place interchange presets and your blueprints' },
+  { id: 'zone', label: 'Zoning', key: '5', icon: '▦', tip: 'Paint residential, commercial, industrial and office zones' },
+  { id: 'transit', label: 'Transit', key: '6', icon: '◉', tip: 'Bus stops and routes' },
+  { id: 'traffic', label: 'Traffic', key: '8', icon: '⊞', tip: 'Junction control, signal timing and lane connections' },
+  { id: 'bulldoze', label: 'Demolish', key: '4', icon: '✕', tip: 'Remove roads and stops' },
 ];
+const TOOL_KEYS: Record<string, ToolName> = { ...Object.fromEntries(CATS.map((c) => [c.key, c.id])), '7': 'capture' };
 const OVERLAYS: { id: Overlay; label: string }[] = [
   { id: 'none', label: 'None' }, { id: 'congestion', label: 'Congestion' }, { id: 'speed', label: 'Speed' }, { id: 'capacity', label: 'Capacity use' },
   { id: 'volume', label: 'Traffic volume' }, { id: 'demand', label: 'Travel demand' }, { id: 'access', label: 'Accessibility' }, { id: 'ridership', label: 'Ridership' }, { id: 'freight', label: 'Freight' },
@@ -39,6 +41,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
   const [ctx, setCtx] = useState<Ctx | null>(null);
   const [, force] = useReducer((x: number) => x + 1, 0);
   const [stats, setStats] = useState(false);
+  const [view, setView] = useState(false);
   useStore();
 
   useEffect(() => {
@@ -72,7 +75,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
       if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? ctx.game.redoEdit() : ctx.game.undoEdit(); return; }
       if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); ctx.game.redoEdit(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const t = TOOLS.find((x) => x.key === e.key); if (t) { setTool(t.id); return; }
+      const t = TOOL_KEYS[e.key]; if (t) { setTool(t); return; }
       if (e.key === ' ') { e.preventDefault(); const sp = ctx.game.status?.speed ?? 1; ctx.game.setSpeed(sp ? 0 : 1); }
       if (k === 'e') { ctx.r.view.exploded = !ctx.r.view.exploded; force(); }
     };
@@ -109,11 +112,19 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
           <button className="ghost" onClick={() => game.save().then(() => game.toast('Saved')).catch((e) => game.toast(`Save failed: ${e?.message ?? e}`, 'warn'))}>Save</button>
           <button className={stats ? 'ghost on' : 'ghost'} onClick={() => setStats(!stats)}>Stats</button>
         </header>
-        <nav className="toolbar" aria-label="Tools">
-          {TOOLS.map((t) => <button key={t.id} className={S.tool === t.id ? 'tool on' : 'tool'} aria-pressed={S.tool === t.id} title={`${t.label} (${t.key})`} onClick={() => setTool(t.id)}>{t.icon}</button>)}
-        </nav>
+        <div className="dock">
+          <SubBar ctx={ctx} setTool={setTool} />
+          <nav className="toolbar" aria-label="Tools">
+            {CATS.map((t) => {
+              const on = S.tool === t.id || (t.id === 'interchange' && S.tool === 'capture');
+              return <button key={t.id} className={on ? 'tool on' : 'tool'} aria-pressed={on} title={`${t.tip} (${t.key})`} onClick={() => setTool(t.id)}><span aria-hidden>{t.icon}</span>{t.label}<kbd>{t.key}</kbd></button>;
+            })}
+            <span className="sep" />
+            <button className={view ? 'tool on' : 'tool'} aria-pressed={view} title="Overlays, layers and graphics" onClick={() => setView(!view)}><span aria-hidden>◐</span>View</button>
+          </nav>
+        </div>
         <ToolOptions ctx={ctx} />
-        <ViewControls ctx={ctx} onChange={force} />
+        {view && <ViewControls ctx={ctx} onChange={force} />}
         <Inspector ctx={ctx} />
         {stats && <StatsPanel ctx={ctx} onClose={() => setStats(false)} />}
         <div className="hint" aria-live="polite">
@@ -124,6 +135,26 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
       </>}
     </div>
   );
+}
+
+/** The active category's main choices, one click each. */
+function SubBar({ ctx, setTool }: { ctx: Ctx; setTool: (t: ToolName) => void }) {
+  const R = S.road, ic = S.ic;
+  let items: { key: string; label: string; on: boolean; color?: string; pick: () => void }[] = [];
+  switch (S.tool) {
+    case 'road': items = ROAD_TYPES.map((t) => ({ key: t, label: ROAD_SPECS[t].label, on: R.type === t, color: hex(ROAD_SPECS[t].color), pick: () => update(() => { R.type = t; R.lanesF = ROAD_SPECS[t].lanesF; R.lanesB = ROAD_SPECS[t].lanesB; R.oneWay = false; }) })); break;
+    case 'interchange': case 'capture':
+      items = [...PRESETS.map((p) => ({ key: p, label: PRESET_LABELS[p], on: S.tool === 'interchange' && ic.preset === p, pick: () => { update(() => { ic.preset = p; ic.bp = null; ic.opts = { ...DEFAULT_PRESET_OPTS[p] }; }); if (S.tool !== 'interchange') setTool('interchange'); } })),
+        { key: 'cap', label: 'Capture blueprint (7)', on: S.tool === 'capture', pick: () => setTool('capture') }];
+      break;
+    case 'zone': items = ZONE_NAMES.map((n, i) => ({ key: n, label: n, on: S.zone.zone === i, color: i ? hex(ZONE_COLORS[i]) : '#888', pick: () => update(() => { S.zone.zone = i; }) })); break;
+    case 'transit': items = [
+      { key: 'stop', label: 'Place stops', on: S.transit.mode === 'stop', pick: () => update(() => { S.transit.mode = 'stop'; S.transit.draft = []; }) },
+      { key: 'route', label: 'Draw route', on: S.transit.mode === 'route', pick: () => update(() => { S.transit.mode = 'route'; }) }]; break;
+  }
+  void ctx;
+  if (!items.length) return null;
+  return <div className="subbar chips">{items.map((i) => <button key={i.key} className={i.on ? 'chip on' : 'chip'} style={i.color ? { borderColor: i.color } : undefined} onClick={i.pick}>{i.label}</button>)}</div>;
 }
 
 function Toast({ text, kind, at, onDone }: { text: string; kind: string; at: number; onDone: () => void }) {
@@ -180,9 +211,7 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
   switch (S.tool) {
     case 'road': return (
       <div className="toolopts panel">
-        <div className="chips">{ROAD_TYPES.map((t) => (
-          <button key={t} className={R.type === t ? 'chip on' : 'chip'} style={{ borderColor: hex(ROAD_SPECS[t].color) }} onClick={() => update(() => { R.type = t; R.lanesF = ROAD_SPECS[t].lanesF; R.lanesB = ROAD_SPECS[t].lanesB; R.oneWay = false; })}>{ROAD_SPECS[t].label}</button>
-        ))}</div>
+        <h4>{ROAD_SPECS[R.type].label}</h4>
         <Num label="Lanes →" value={R.lanesF} min={1} max={6} onChange={(v) => update(() => { R.lanesF = v; })} />
         {!R.oneWay && <Num label="Lanes ←" value={R.lanesB} min={1} max={6} onChange={(v) => update(() => { R.lanesB = v; })} />}
         <Num label="Height" value={R.elev} min={-30} max={40} unit=" m" onChange={(v) => update(() => { R.elev = v; })} />
@@ -197,7 +226,6 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
     );
     case 'zone': return (
       <div className="toolopts panel">
-        <div className="chips">{ZONE_NAMES.map((n, i) => <button key={n} className={S.zone.zone === i ? 'chip on' : 'chip'} style={{ borderColor: i ? hex(ZONE_COLORS[i]) : '#888' }} onClick={() => update(() => { S.zone.zone = i; })}>{n}</button>)}</div>
         <div className="chips">{['Low', 'Medium', 'High'].map((n, i) => <button key={n} className={S.zone.density === i ? 'chip on' : 'chip'} onClick={() => update(() => { S.zone.density = i; })}>{n} density</button>)}</div>
         <Num label="Brush" value={S.zone.radius} min={0} max={12} onChange={(v) => update(() => { S.zone.radius = v; })} />
         <p className="small">Buildings grow only near roads and when there is demand.</p>
@@ -205,10 +233,7 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
     );
     case 'transit': return (
       <div className="toolopts panel">
-        <div className="chips">
-          <button className={S.transit.mode === 'stop' ? 'chip on' : 'chip'} onClick={() => update(() => { S.transit.mode = 'stop'; S.transit.draft = []; })}>Place stops</button>
-          <button className={S.transit.mode === 'route' ? 'chip on' : 'chip'} onClick={() => update(() => { S.transit.mode = 'route'; })}>Draw route</button>
-        </div>
+        <h4>Routes</h4>
         <ul className="list">{ctx.game.transit.routes.map((r) => <li key={r.id}><button className="linkish" onClick={() => update(() => { S.sel = { kind: 'route', id: r.id }; })}><i className="sw" style={{ background: hex(r.color) }} />{r.name} · {r.stops.length} stops</button></li>)}</ul>
       </div>
     );
@@ -216,7 +241,7 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
       const ic = S.ic;
       return (
         <div className="toolopts panel">
-          <div className="chips">{PRESETS.map((p) => <button key={p} className={ic.preset === p ? 'chip on' : 'chip'} onClick={() => update(() => { ic.preset = p; ic.bp = null; ic.opts = { ...DEFAULT_PRESET_OPTS[p] }; })}>{PRESET_LABELS[p]}</button>)}</div>
+          <h4>{ic.preset ? PRESET_LABELS[ic.preset] : ic.bp?.name ?? 'Blueprint'}</h4>
           {ic.preset && <>
             <label>Main road <select value={ic.opts.main} onChange={(e) => update(() => { ic.opts = { ...ic.opts, main: e.target.value as never }; })}>{ROAD_TYPES.filter((t) => t !== 'busway').map((t) => <option key={t} value={t}>{ROAD_SPECS[t].label}</option>)}</select></label>
             <label>Crossing road <select value={ic.opts.cross} onChange={(e) => update(() => { ic.opts = { ...ic.opts, cross: e.target.value as never }; })}>{ROAD_TYPES.filter((t) => t !== 'busway').map((t) => <option key={t} value={t}>{ROAD_SPECS[t].label}</option>)}</select></label>

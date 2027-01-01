@@ -465,6 +465,16 @@ function captureTool(c: Ctx): ToolHandler {
   };
 }
 
+// ---------------------------------------------------------------- traffic management
+function trafficTool(c: Ctx): ToolHandler {
+  const base = selectTool(c);
+  update(() => { S.hint = 'Click a junction to set its control, signal timing and lane connections'; });
+  return {
+    ...base, key: undefined,
+    down(p) { const n = nearNode(c, p, 0); update(() => { S.sel = n !== undefined ? { kind: 'node', id: n } : null; }); return n !== undefined; },
+  };
+}
+
 export function makeTool(name: ToolName, c: Ctx): ToolHandler {
   c.r.view.zoning = name === 'zone';
   update(() => { S.warnings = []; if (name !== 'transit') S.transit.draft = []; });
@@ -475,6 +485,7 @@ export function makeTool(name: ToolName, c: Ctx): ToolHandler {
     case 'transit': return transitTool(c);
     case 'interchange': return interchangeTool(c);
     case 'capture': return captureTool(c);
+    case 'traffic': return trafficTool(c);
     default: return selectTool(c);
   }
 }
