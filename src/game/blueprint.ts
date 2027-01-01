@@ -226,7 +226,20 @@ function build(net: Network, bp: Blueprint, ports: PlanPort[], replace: boolean,
   }
   const added = bp.segs.map((s) => net.addSeg(map.get(s.a)!, map.get(s.b)!, s.props, { ...s.c1 }, { ...s.c2 }));
   for (const n of deg0.keys()) net.pruneNode(n);
-  const deadEnds = [...deg0].filter(([n, d]) => d >= 2 && net.adj.get(n)?.length === 1).map(([n]) => n);
+  const stranded = () => [...deg0].filter(([n, d]) => d >= 2 && net.adj.get(n)?.length === 1).map(([n]) => n);
+  // 5. replacing: join each two-way road we cut to the nearest open arm, so it becomes a gateway instead of a dead end
+  // shortcut: straight link, no curve fitting to the arm's heading; fine for the short gaps a footprint leaves
+  if (replace) {
+    const free = ports.filter((p) => !p.attach).map((p) => map.get(p.k)!);
+    for (const n of stranded()) {
+      const s = net.segs.get(net.adj.get(n)![0])!, N = net.nodes.get(n)!;
+      if (!s.lanesF || !s.lanesB) continue;
+      let best = -1, bd = R * 1.6;
+      for (const f of free) { const F = net.nodes.get(f)!, d = Math.hypot(F.x - N.x, F.y - N.y); if (d < bd && Math.abs(F.z - N.z) < 4) { bd = d; best = f; } }
+      if (best >= 0) net.addSeg(n, best, { type: s.type, lanesF: s.lanesF, lanesB: s.lanesB, speed: s.speed, name: s.name });
+    }
+  }
+  const deadEnds = stranded();
   return { added, conflicts, deadEnds, map };
 }
 

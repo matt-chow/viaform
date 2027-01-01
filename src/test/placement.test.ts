@@ -104,6 +104,17 @@ describe('interchange placement', () => {
     expect(net.segs.has(col)).toBe(false);
   });
 
+  it('reconnects a road it replaces to an open arm instead of stranding it', () => {
+    const net = new Network();
+    net.addSeg(net.addNode(-1500, 0), net.addNode(1500, 0), { type: 'motorway' });
+    const w = net.addNode(-1200, -250), e = net.addNode(1200, -250); // a collector alongside, through the footprint at ground level
+    net.addSeg(w, e, { type: 'collector' });
+    const r = placeBlueprint(net, makePreset('diamond', DEFAULT_PRESET_OPTS.diamond), { x: 0, y: 0, rot: 0, mirror: false, scale: 1 }, true);
+    expect(r.errors).toEqual([]);
+    expect(reach(net, w, e)).toBe(true);
+    expect(reach(net, e, w)).toBe(true);
+  });
+
   it('joins ports with smooth tangents (no kink at the splice)', () => {
     const { net, a, b } = curvedSite();
     placeBlueprint(net, makePreset('diamond', DEFAULT_PRESET_OPTS.diamond), { x: 0, y: -47, rot: 0, mirror: false, scale: 1 });
