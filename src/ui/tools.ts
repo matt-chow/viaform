@@ -456,6 +456,7 @@ function interchangeTool(c: Ctx): ToolHandler {
     }
     return plan;
   };
+  let roadA: number | null = null; // road angle at the last snap: the player's quarter-turn choice is measured from it
   return {
     cursor: 'copy',
     move(p, e) {
@@ -467,6 +468,7 @@ function interchangeTool(c: Ctx): ToolHandler {
       if (!h) return;
       const q = net.pointAt(h.id, h.t);
       let a = tangent(h.id, h.t);
+      const raw = a;
       at = { x: q.x, y: q.y };
       // a second highway at a clearly different angle: snap to where the two centrelines meet
       const h2 = net.nearestSeg(p.x, p.y, R * 3, (s) => hwy(s) && s.id !== h.id && Math.abs(Math.sin(tangent(s.id, 0.5) - a)) > 0.5);
@@ -477,8 +479,8 @@ function interchangeTool(c: Ctx): ToolHandler {
         const x = { x: q.x + Math.cos(a) * u, y: q.y + Math.sin(a) * u };
         if (Math.hypot(x.x - p.x, x.y - p.y) < R * 3) { at = x; crossing = true; }
       }
-      // keep the player's rotation choice modulo the road direction
-      const k = Math.round((S.ic.rot - a) / (Math.PI / 2));
+      // keep the player's quarter-turn relative to the road (main road along it by default), not the last snap's absolute angle
+      const k = roadA === null ? 0 : Math.round((S.ic.rot - roadA) / (Math.PI / 2));
       const bp = currentBlueprint();
       if (!crossing && bp && k % 2 === 0) {
         // main road on a curve: put both main ports on the road, so the chord between them is the new main line
@@ -486,7 +488,7 @@ function interchangeTool(c: Ctx): ToolHandler {
         if (f) { at = { x: f.x, y: f.y }; a = f.rot; }
       }
       a += k * (Math.PI / 2);
-      S.ic.rot = a; snapped = true;
+      S.ic.rot = a; snapped = true; roadA = raw;
     },
     down(_p, e) {
       const bp = currentBlueprint(); if (!bp) return true;
