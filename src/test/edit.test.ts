@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Network } from '../game/network';
-import { advisories, buildRoad } from '../game/edit';
+import { advisories, buildRoad, smoothControls, type Anchor } from '../game/edit';
 
 describe('road editing', () => {
   it('joins an at-grade crossing but not a bridge', () => {
@@ -36,5 +36,19 @@ describe('road editing', () => {
     const net = new Network();
     const r = buildRoad(net, { x: 0, y: 0, z: 0 }, { x: 1000, y: 0, z: 0 }, { type: 'arterial' });
     expect(r.ids.length).toBe(4);
+  });
+
+  it('continues a curved road out of a dead end and into another without kinks', () => {
+    const net = new Network();
+    const a = net.addNode(0, 0), b = net.addNode(200, 0), c = net.addNode(600, 300), d = net.addNode(600, 500);
+    net.addSeg(a, b, { type: 'collector' }); net.addSeg(c, d, { type: 'collector' });
+    const A: Anchor = { x: 200, y: 0, z: 0, node: b }, B: Anchor = { x: 600, y: 300, z: 0, node: c };
+    const r = buildRoad(net, A, B, { type: 'collector' }, smoothControls(net, A, B)!, false);
+    for (const n of [b, c]) {
+      const [h1, h2] = net.adj.get(n)!.map((s) => net.headingFrom(s, n));
+      expect(h1.x * h2.x + h1.y * h2.y).toBeLessThan(-0.99);
+    }
+    expect(r.end).toBe(c);
+    expect(smoothControls(net, { x: 0, y: 0, z: 0, node: a }, { x: 300, y: 0, z: 0 })).toBeNull(); // behind the dead end: manual curve
   });
 });

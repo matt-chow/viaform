@@ -12,14 +12,38 @@ export function anchorNode(net: Network, a: Anchor): number {
   return net.addNode(a.x, a.y, a.z);
 }
 
-/** Cubic control points for a road from A to B, straight or through a quadratic control point C. */
-export function controls(A: V2, B: V2, C?: V2): [V2, V2] {
+/** Cubic control points for a road from A to B: straight, through a quadratic control point C, or given outright. */
+export function controls(A: V2, B: V2, C?: V2 | [V2, V2]): [V2, V2] {
+  if (Array.isArray(C)) return C;
   if (!C) return [{ x: A.x + (B.x - A.x) / 3, y: A.y + (B.y - A.y) / 3 }, { x: A.x + ((B.x - A.x) * 2) / 3, y: A.y + ((B.y - A.y) * 2) / 3 }];
   return [{ x: A.x + ((C.x - A.x) * 2) / 3, y: A.y + ((C.y - A.y) * 2) / 3 }, { x: B.x + ((C.x - B.x) * 2) / 3, y: B.y + ((C.y - B.y) * 2) / 3 }];
 }
 
+/** Direction a road would continue in from a dead end (a node with one segment), if the anchor is one. */
+function onward(net: Network, a: Anchor): V2 | null {
+  const ids = a.node !== undefined ? net.adj.get(a.node) : undefined;
+  if (!ids || ids.length !== 1) return null;
+  const h = net.headingFrom(ids[0], a.node!);
+  return { x: -h.x, y: -h.y };
+}
+
+/** Controls that continue smoothly out of dead ends at A and/or into one at B (no kink). Null when neither end is one or B lies behind. */
+export function smoothControls(net: Network, a: Anchor, b: Anchor): [V2, V2] | null {
+  const tA = onward(net, a), tBo = onward(net, b), d = Math.hypot(b.x - a.x, b.y - a.y);
+  if ((!tA && !tBo) || d < 1) return null;
+  const ux = (b.x - a.x) / d, uy = (b.y - a.y) / d;
+  if (tA && tA.x * ux + tA.y * uy < 0.2) return null;        // would loop back on itself
+  if (tBo && -(tBo.x * ux + tBo.y * uy) < 0.2) return null;  // tBo points out of B, arrival is its reverse
+  const k = d * 0.4; // shortcut: fixed handle length, not a true clothoid; fine for gentle joins
+  const c1 = tA ? { x: a.x + tA.x * k, y: a.y + tA.y * k } : null;
+  const c2 = tBo ? { x: b.x + tBo.x * k, y: b.y + tBo.y * k } : null;
+  if (c1 && c2) return [c1, c2];
+  if (c1) return [c1, { x: b.x + (c1.x - b.x) / 3, y: b.y + (c1.y - b.y) / 3 }];
+  return [{ x: a.x + (c2!.x - a.x) / 3, y: a.y + (c2!.y - a.y) / 3 }, c2!];
+}
+
 /** Add a road between anchors; long roads are cut into ~300 m pieces so they stay editable. Returns new segment ids and end node. */
-export function buildRoad(net: Network, a: Anchor, b: Anchor, props: SegProps, ctrl?: V2, autoJoin = true): { ids: number[]; end: number } {
+export function buildRoad(net: Network, a: Anchor, b: Anchor, props: SegProps, ctrl?: V2 | [V2, V2], autoJoin = true): { ids: number[]; end: number } {
   const na = anchorNode(net, a);
   // the start split may have replaced the segment the end anchor refers to
   if (b.seg && !net.segs.has(b.seg.id)) { const h = net.nearestSeg(b.x, b.y, 2); b = h ? { ...b, seg: { id: h.id, t: h.t } } : { x: b.x, y: b.y, z: b.z }; }

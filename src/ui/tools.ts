@@ -2,7 +2,7 @@
 import type { Graphics } from 'pixi.js';
 import type { Game } from '../game/client';
 import { Network, segDefaults, type SegProps } from '../game/network';
-import { advisories, buildRoad, controls, type Anchor } from '../game/edit';
+import { advisories, buildRoad, controls, smoothControls, type Anchor } from '../game/edit';
 import { bez, nearestOnPoly, sampleBezier, type V2 } from '../game/geom';
 import { ROAD_SPECS, segWidth } from '../game/roads';
 import { segCost } from '../game/costs';
@@ -99,23 +99,26 @@ function roadTool(c: Ctx): ToolHandler {
   };
   const reset = () => { start = null; ctrl = null; update(() => { S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
   reset();
+  // curved mode continues smoothly out of (and into) road ends, with no control click
+  const shape = (b: Anchor) => ctrl ?? (S.road.curve && start ? smoothControls(c.game.net, start, b) ?? undefined : undefined);
   const preview = (b: Anchor) => {
     if (!start) return;
     const tmp = new Network(), a = tmp.addNode(start.x, start.y, start.z), e = tmp.addNode(b.x, b.y, b.z);
-    const [c1, c2] = controls(start, b, ctrl ?? undefined);
+    const [c1, c2] = controls(start, b, shape(b));
     const id = tmp.addSeg(a, e, props(), c1, c2), L = tmp.length(id);
     const cost = segCost(tmp, tmp.segs.get(id)!, (x, y) => isWater(c.game.world, x, y));
     const warn = advisories(tmp, [id]);
     const grade = L > 1 ? ((b.z - start.z) / L) * 100 : 0;
-    update(() => { S.hint = `${Math.round(L)} m · grade ${grade.toFixed(1)}% · ${money(cost)}${ctrl || !S.road.curve ? '' : ' · click to set the curve'}`; S.warnings = warn; });
+    update(() => { S.hint = `${Math.round(L)} m · grade ${grade.toFixed(1)}% · ${money(cost)}${shape(b) || !S.road.curve ? '' : ' · click to set the curve'}`; S.warnings = warn; });
   };
   return {
     cursor: 'crosshair',
     down(p, e) {
       const a = resolve(c, p, e, S.road.elev, start ?? undefined);
       if (!start) { start = a; update(() => { S.hint = S.road.curve ? 'Click to place the curve control point' : 'Click to end the road (it continues from there)'; }); return true; }
-      if (S.road.curve && !ctrl) { ctrl = { x: p.x, y: p.y }; return true; }
-      const { ids, end } = buildRoad(c.game.net, start, a, props(), ctrl ?? undefined, S.road.autoJoin);
+      const sh = shape(a);
+      if (S.road.curve && !sh) { ctrl = { x: p.x, y: p.y }; return true; }
+      const { ids, end } = buildRoad(c.game.net, start, a, props(), sh, S.road.autoJoin);
       const N = c.game.net.nodes.get(end)!;
       commit(c, ids);
       start = { x: N.x, y: N.y, z: N.z, node: end }; ctrl = null;
@@ -128,7 +131,7 @@ function roadTool(c: Ctx): ToolHandler {
       if (hover) anchorMark(g, c, hover, scale);
       if (!start || !hover) return;
       anchorMark(g, c, start, scale);
-      const [c1, c2] = controls(start, hover, ctrl ?? undefined);
+      const [c1, c2] = controls(start, hover, shape(hover));
       const w = segWidth({ lanesF: S.road.lanesF, lanesB: S.road.oneWay ? 0 : S.road.lanesB, median: S.road.oneWay ? 0 : ROAD_SPECS[S.road.type].median, shoulder: ROAD_SPECS[S.road.type].shoulder });
       strokeBez(g, c, start, c1, c2, hover); g.stroke({ width: Math.max(w, 2 / scale), color: ROAD_SPECS[S.road.type].color, alpha: 0.55, cap: 'round' });
       if (ctrl) { g.moveTo(start.x, start.y).lineTo(ctrl.x, ctrl.y).lineTo(hover.x, hover.y).stroke({ width: 1 / scale, color: 0xffffff, alpha: 0.35 }); g.circle(ctrl.x, ctrl.y, 4 / scale).fill(0xffffff); }
