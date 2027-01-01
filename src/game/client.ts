@@ -63,7 +63,8 @@ export class Game {
   highways: { key: number; label: string; ids: number[] }[] = [];
   graph: LaneGraph | null = null; private graphVer = -1;
   cellsVer = 0; netVer = 0; transitVer = 0;
-  private undo: NetData[] = []; private redo: NetData[] = [];
+  // each step keeps what the edit cost, so undo refunds it in full (not the 50% demolition rate) and redo charges it again
+  private undo: { net: NetData; cost: number }[] = []; private redo: { net: NetData; cost: number }[] = [];
   private costs = new Map<string, number>();
   private stopPos = new Map<number, { x: number; y: number }>();
   private subs = new Set<() => void>();
@@ -149,7 +150,7 @@ export class Game {
     if (!this.ready) return;
     this.highways = nameHighways(this.net);
     const cost = this.editCost();
-    this.undo.push(this.committed); if (this.undo.length > UNDO_MAX) this.undo.shift();
+    this.undo.push({ net: this.committed, cost }); if (this.undo.length > UNDO_MAX) this.undo.shift();
     this.redo = [];
     this.send(cost);
   }
@@ -167,15 +168,15 @@ export class Game {
 
   undoEdit() {
     const d = this.undo.pop(); if (!d) return;
-    this.redo.push(this.committed);
-    this.net = Network.from(d); this.highways = nameHighways(this.net);
-    this.send(this.editCost());
+    this.redo.push({ net: this.committed, cost: d.cost });
+    this.net = Network.from(d.net); this.highways = nameHighways(this.net);
+    this.send(-d.cost);
   }
   redoEdit() {
     const d = this.redo.pop(); if (!d) return;
-    this.undo.push(this.committed);
-    this.net = Network.from(d); this.highways = nameHighways(this.net);
-    this.send(this.editCost());
+    this.undo.push({ net: this.committed, cost: d.cost });
+    this.net = Network.from(d.net); this.highways = nameHighways(this.net);
+    this.send(d.cost);
   }
   get canUndo() { return this.undo.length > 0; }
   get canRedo() { return this.redo.length > 0; }
