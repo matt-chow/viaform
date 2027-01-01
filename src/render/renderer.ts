@@ -190,7 +190,11 @@ export class Renderer {
     this.drawVehicles();
     this.drawSignals();
     for (const t of this.labels.children) t.scale.set(1 / c.scale);
-    this.labels.children.forEach((t) => { const lab = t as Text & { minScale?: number }; t.visible = c.scale >= (lab.minScale ?? 0); });
+    const lw = (this.el.clientWidth / 2 + 300) / c.scale, lh = (this.el.clientHeight / 2 + 300) / c.scale; // 300 px: room for a label's text
+    this.labels.children.forEach((t) => {
+      const lab = t as Text & { minScale?: number };
+      t.visible = c.scale >= (lab.minScale ?? 0) && Math.abs(t.x - c.x) < lw && Math.abs(t.y - c.y) < lh;
+    });
     this.preview.clear();
     this.tool?.draw?.(this.preview, c.scale);
     this.zoneTint.alpha = this.view.zoning ? 0.55 : 0.13;
@@ -328,9 +332,11 @@ export class Renderer {
   private drawSignals() {
     const g = this.signals, G = this.game; g.clear();
     if (this.cam.scale < 0.5) return;
-    const graph = G.laneGraph(), S = G.frames.signals;
+    const graph = G.laneGraph(), S = G.frames.signals, c = this.cam;
+    const hw = this.el.clientWidth / 2 / c.scale + 60, hh = this.el.clientHeight / 2 / c.scale + 60;
     for (let i = 0; i + 2 < S.length; i += 3) {
       const info = graph.nodes.get(S[i]); if (!info) continue;
+      const n = G.net.nodes.get(S[i]); if (n && (Math.abs(n.x - c.x) > hw || Math.abs(n.y - c.y) > hh)) continue; // off-screen junction
       const phase = info.phases[S[i + 1]] ?? [], st = S[i + 2];
       for (const e of info.inEdges) {
         const ed = graph.edges.get(e); if (!ed) continue;
