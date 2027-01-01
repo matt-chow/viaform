@@ -4,7 +4,7 @@ import type { RoadType } from '../game/types';
 import type { Blueprint } from '../game/blueprint';
 import { DEFAULT_PRESET_OPTS, type PresetName, type PresetOpts } from '../game/presets';
 
-export type ToolName = 'select' | 'road' | 'bulldoze' | 'zone' | 'transit' | 'interchange' | 'capture' | 'traffic';
+export type ToolName = 'select' | 'road' | 'bulldoze' | 'zone' | 'transit' | 'interchange' | 'capture' | 'traffic' | 'upgrade';
 export type Sel = { kind: 'seg'; id: number } | { kind: 'node'; id: number } | { kind: 'stop'; id: number } | { kind: 'route'; id: number } | { kind: 'muni'; id: number } | null;
 
 export const S = {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Network } from '../game/network';
-import { advisories, buildRoad, smoothControls, type Anchor } from '../game/edit';
+import { advisories, buildRoad, smoothControls, upgradeSeg, type Anchor } from '../game/edit';
 
 describe('road editing', () => {
   it('joins an at-grade crossing but not a bridge', () => {
@@ -50,5 +50,21 @@ describe('road editing', () => {
     }
     expect(r.end).toBe(c);
     expect(smoothControls(net, { x: 0, y: 0, z: 0, node: a }, { x: 300, y: 0, z: 0 })).toBeNull(); // behind the dead end: manual curve
+  });
+
+  it('upgrades roads in place and keeps one-way direction', () => {
+    const net = new Network();
+    const a = net.addNode(0, 0), b = net.addNode(300, 0), c = net.addNode(300, 300);
+    const two = net.addSeg(a, b, { type: 'local', name: 'Elm St' });
+    const one = net.addSeg(b, c, { type: 'local', lanesF: 0, lanesB: 1 }); // one-way drawn backwards
+    net.nodes.get(b)!.conn = [[0, 0, 0, 0]];
+    const geo = JSON.stringify(net.segs.get(two)!.c1);
+    expect(upgradeSeg(net, two, { type: 'arterial', lanesF: 2, lanesB: 2 })).toBe(true);
+    const s = net.segs.get(two)!;
+    expect([s.type, s.lanesF, s.lanesB, s.name, JSON.stringify(s.c1)]).toEqual(['arterial', 2, 2, 'Elm St', geo]);
+    expect(net.nodes.get(b)!.conn).toBeUndefined();
+    expect(upgradeSeg(net, two, { type: 'arterial', lanesF: 2, lanesB: 2 })).toBe(false);
+    upgradeSeg(net, one, { type: 'collector', lanesF: 2, lanesB: 0, median: 0 });
+    expect([net.segs.get(one)!.lanesF, net.segs.get(one)!.lanesB]).toEqual([0, 2]);
   });
 });

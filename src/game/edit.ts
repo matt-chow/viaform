@@ -1,6 +1,6 @@
 // Network editing operations shared by the tools: drawing roads, joining crossings, advisory checks.
 import { minRadius, type V2 } from './geom';
-import type { Network, SegProps } from './network';
+import { segDefaults, type Network, type SegProps } from './network';
 import { segWidth } from './roads';
 
 export interface Anchor { x: number; y: number; z: number; node?: number; seg?: { id: number; t: number } }
@@ -40,6 +40,20 @@ export function smoothControls(net: Network, a: Anchor, b: Anchor): [V2, V2] | n
   if (c1 && c2) return [c1, c2];
   if (c1) return [c1, { x: b.x + (c1.x - b.x) / 3, y: b.y + (c1.y - b.y) / 3 }];
   return [{ x: a.x + (c2!.x - a.x) / 3, y: a.y + (c2!.y - a.y) / 3 }, c2!];
+}
+
+/** Give an existing road a new type and lane layout in place (geometry, name, tolls kept). False when nothing changes. */
+export function upgradeSeg(net: Network, id: number, props: SegProps): boolean {
+  const s = net.segs.get(id); if (!s) return false;
+  const d = segDefaults(props);
+  let { lanesF, lanesB } = d;
+  if (s.lanesF === 0) [lanesF, lanesB] = [lanesB, lanesF]; // a one-way drawn backwards keeps its direction
+  if (s.type === d.type && s.lanesF === lanesF && s.lanesB === lanesB) return false;
+  const lanesChanged = s.lanesF !== lanesF || s.lanesB !== lanesB;
+  Object.assign(s, { type: d.type, speed: d.speed, median: d.median, shoulder: d.shoulder, lanesF, lanesB, useF: segDefaults({ type: d.type, lanesF }).useF, useB: segDefaults({ type: d.type, lanesB }).useB });
+  if (lanesChanged) for (const n of [s.a, s.b]) delete net.nodes.get(n)!.conn; // custom lane connections no longer match
+  net.touchSeg(id);
+  return true;
 }
 
 /** Add a road between anchors; long roads are cut into ~300 m pieces so they stay editable. Returns new segment ids and end node. */

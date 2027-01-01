@@ -2,7 +2,7 @@
 import type { Graphics } from 'pixi.js';
 import type { Game } from '../game/client';
 import { Network, segDefaults, type SegProps } from '../game/network';
-import { advisories, buildRoad, controls, smoothControls, type Anchor } from '../game/edit';
+import { advisories, buildRoad, controls, smoothControls, upgradeSeg, type Anchor } from '../game/edit';
 import { bez, nearestOnPoly, sampleBezier, type V2 } from '../game/geom';
 import { ROAD_SPECS, segWidth } from '../game/roads';
 import { segCost } from '../game/costs';
@@ -91,12 +91,35 @@ function anchorMark(g: Graphics, c: Ctx, a: Anchor, scale: number) {
 }
 
 // ---------------------------------------------------------------- road
+/** The road tool's current settings as segment properties. */
+const roadProps = (): SegProps => {
+  const R = S.road, one = R.oneWay;
+  return { type: R.type, lanesF: R.lanesF, lanesB: one ? 0 : R.lanesB, ...(one ? { median: 0 } : {}) };
+};
+
+/** Drag over roads to give them the current type and lanes, in place. */
+function upgradeTool(c: Ctx): ToolHandler {
+  let down = false, hover: number | null = null, changed: number[] = [];
+  update(() => { S.hint = 'Click or drag along roads to give them the selected type and lanes'; });
+  const hit = (p: WPt) => nearSeg(c, p, 0)?.id ?? null;
+  const apply = (id: number | null) => { if (id !== null && !changed.includes(id) && upgradeSeg(c.game.net, id, roadProps())) changed.push(id); };
+  return {
+    cursor: 'cell',
+    down(p) { down = true; changed = []; apply(hit(p)); return true; },
+    move(p) { hover = hit(p); if (down) apply(hover); },
+    up() { if (!down) return; down = false; if (changed.length) commit(c, changed); },
+    draw(g) {
+      const net = c.game.net; if (hover === null || !net.segs.has(hover)) return;
+      const pts = net.geo(hover).pts;
+      pts.forEach((q, i) => (i ? g.lineTo(q.x, Y(c, q.y, q.z)) : g.moveTo(q.x, Y(c, q.y, q.z))));
+      g.stroke({ width: segWidth(segDefaults(roadProps())) + 3, color: ROAD_SPECS[S.road.type].color, alpha: 0.6, cap: 'round' });
+    },
+  };
+}
+
 function roadTool(c: Ctx): ToolHandler {
   let start: Anchor | null = null, ctrl: V2 | null = null, hover: Anchor | null = null;
-  const props = (): SegProps => {
-    const R = S.road, one = R.oneWay;
-    return { type: R.type, lanesF: R.lanesF, lanesB: one ? 0 : R.lanesB, ...(one ? { median: 0 } : {}) };
-  };
+  const props = roadProps;
   const reset = () => { start = null; ctrl = null; update(() => { S.readout = null; S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
   reset();
   // curved mode continues smoothly out of (and into) road ends, with no control click
@@ -497,6 +520,7 @@ export function makeTool(name: ToolName, c: Ctx): ToolHandler {
     case 'interchange': return interchangeTool(c);
     case 'capture': return captureTool(c);
     case 'traffic': return trafficTool(c);
+    case 'upgrade': return upgradeTool(c);
     default: return selectTool(c);
   }
 }

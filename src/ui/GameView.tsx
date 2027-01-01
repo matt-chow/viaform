@@ -29,7 +29,7 @@ const CATS: { id: ToolName; label: string; key: string; icon: string; tip: strin
   { id: 'traffic', label: 'Traffic', key: '8', icon: '⊞', tip: 'Junction control, signal timing and lane connections' },
   { id: 'bulldoze', label: 'Demolish', key: '4', icon: '✕', tip: 'Remove roads and stops' },
 ];
-const TOOL_KEYS: Record<string, ToolName> = { ...Object.fromEntries(CATS.map((c) => [c.key, c.id])), '7': 'capture' };
+const TOOL_KEYS: Record<string, ToolName> = { ...Object.fromEntries(CATS.map((c) => [c.key, c.id])), '7': 'capture', u: 'upgrade' };
 const OVERLAYS: { id: Overlay; label: string }[] = [
   { id: 'none', label: 'None' }, { id: 'congestion', label: 'Congestion' }, { id: 'speed', label: 'Speed' }, { id: 'capacity', label: 'Capacity use' },
   { id: 'volume', label: 'Traffic volume' }, { id: 'demand', label: 'Travel demand' }, { id: 'access', label: 'Accessibility' }, { id: 'ridership', label: 'Ridership' }, { id: 'freight', label: 'Freight' },
@@ -106,7 +106,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
           {st && session.mode !== 'lab' && <Demand d={st.demand} />}
           <span className="grow" />
           <select className="goto" aria-label="Go to" value="" onChange={(e) => {
-            const v = e.target.value, W = game.world;
+            const v = e.target.value, W = game.world; e.target.blur(); // keep keyboard shortcuts working
             if (v === 'all') ctx.r.fitBox(0, 0, W.size, W.size);
             else { const m = W.munis[+v]; if (m) { ctx.r.fitBox(m.x - 900, m.y - 900, m.x + 900, m.y + 900); update(() => { S.sel = { kind: 'muni', id: +v }; }); } }
           }}>
@@ -126,7 +126,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
           <SubBar ctx={ctx} setTool={setTool} />
           <nav className="toolbar" aria-label="Tools">
             {CATS.map((t) => {
-              const on = S.tool === t.id || (t.id === 'interchange' && S.tool === 'capture');
+              const on = S.tool === t.id || (t.id === 'interchange' && S.tool === 'capture') || (t.id === 'road' && S.tool === 'upgrade');
               return <button key={t.id} className={on ? 'tool on' : 'tool'} aria-pressed={on} title={`${t.tip} (${t.key})`} onClick={() => setTool(t.id)}><span aria-hidden>{t.icon}</span>{t.label}<kbd>{t.key}</kbd></button>;
             })}
             <span className="sep" />
@@ -151,7 +151,10 @@ function SubBar({ ctx, setTool }: { ctx: Ctx; setTool: (t: ToolName) => void }) 
   const R = S.road, ic = S.ic;
   let items: { key: string; label: string; on: boolean; color?: string; pick: () => void }[] = [];
   switch (S.tool) {
-    case 'road': items = ROAD_TYPES.map((t) => ({ key: t, label: ROAD_SPECS[t].label, on: R.type === t, color: hex(ROAD_SPECS[t].color), pick: () => update(() => { R.type = t; R.lanesF = ROAD_SPECS[t].lanesF; R.lanesB = ROAD_SPECS[t].lanesB; R.oneWay = false; }) })); break;
+    case 'road': case 'upgrade': items = [
+      ...ROAD_TYPES.map((t) => ({ key: t, label: ROAD_SPECS[t].label, on: R.type === t, color: hex(ROAD_SPECS[t].color), pick: () => update(() => { R.type = t; R.lanesF = ROAD_SPECS[t].lanesF; R.lanesB = ROAD_SPECS[t].lanesB; R.oneWay = false; }) })),
+      { key: 'draw', label: '╱ Draw', on: S.tool === 'road', pick: () => setTool('road') },
+      { key: 'upg', label: '⇪ Upgrade (U)', on: S.tool === 'upgrade', pick: () => setTool('upgrade') }]; break;
     case 'interchange': case 'capture':
       items = [...PRESETS.map((p) => ({ key: p, label: PRESET_LABELS[p], on: S.tool === 'interchange' && ic.preset === p, pick: () => { update(() => { ic.preset = p; ic.bp = null; ic.opts = { ...DEFAULT_PRESET_OPTS[p] }; }); if (S.tool !== 'interchange') setTool('interchange'); } })),
         { key: 'cap', label: 'Capture blueprint (7)', on: S.tool === 'capture', pick: () => setTool('capture') }];
@@ -245,7 +248,7 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
   useEffect(() => { refresh(); }, []);
   const R = S.road;
   switch (S.tool) {
-    case 'road': return (
+    case 'road': case 'upgrade': return (
       <div className="toolopts panel">
         <h4>{ROAD_SPECS[R.type].label}</h4>
         <Num label="Lanes →" value={R.lanesF} min={1} max={6} onChange={(v) => update(() => { R.lanesF = v; })} />
