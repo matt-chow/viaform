@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LaneGraph } from '../game/lanegraph';
 import { Network } from '../game/network';
-import { advisories, buildRoad, reverseSeg, smoothControls, upgradeSeg, type Anchor } from '../game/edit';
+import { advisories, buildRoad, reverseSeg, smoothControls, splitCarriageways, upgradeSeg, type Anchor } from '../game/edit';
 
 describe('road editing', () => {
   it('joins an at-grade crossing but not a bridge', () => {
@@ -81,5 +81,23 @@ describe('road editing', () => {
     reverseSeg(net, two);
     expect([net.segs.get(two)!.lanesF, net.segs.get(two)!.lanesB]).toEqual([1, 3]);
     expect(reverseSeg(net, net.addSeg(a, c, { type: 'local' }))).toBe(false);
+  });
+
+  it('splits a two-way road into one-way carriageways that rejoin at the ends', () => {
+    const net = new Network();
+    const a = net.addNode(0, 0), b = net.addNode(800, 0), x = net.addNode(-300, 0), y = net.addNode(1100, 0);
+    net.addSeg(x, a, { type: 'arterial' }); net.addSeg(b, y, { type: 'arterial' });
+    const id = net.addSeg(a, b, { type: 'arterial', lanesF: 2, lanesB: 2, name: 'Main' }, { x: 260, y: -120 }, { x: 540, y: -120 });
+    const ids = splitCarriageways(net, id)!;
+    expect(ids.length).toBe(6);
+    expect(net.segs.has(id)).toBe(false);
+    const g = LaneGraph.build(net), out = (n: number) => [...g.edges.values()].filter((e) => e.from === n).map((e) => e.to);
+    const reach = (f: number, t: number) => { const seen = new Set([f]), st = [f]; while (st.length) { const n = st.pop()!; if (n === t) return true; for (const m of out(n)) if (!seen.has(m)) { seen.add(m); st.push(m); } } return false; };
+    expect(reach(x, y) && reach(y, x)).toBe(true);
+    for (const i of ids) { const s = net.segs.get(i)!; expect(s.lanesF === 0 || s.lanesB === 0).toBe(true); expect(s.name).toBe('Main'); }
+    // the two middle pieces sit on opposite sides, about 14 m apart
+    const mid = ids.filter((i) => ![a, b].includes(net.segs.get(i)!.a) && ![a, b].includes(net.segs.get(i)!.b)).map((i) => net.pointAt(i, 0.5));
+    expect(Math.abs(mid[0].y - mid[1].y)).toBeGreaterThan(10);
+    expect(splitCarriageways(net, ids[0])).toBeNull();
   });
 });

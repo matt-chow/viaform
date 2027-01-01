@@ -51,6 +51,34 @@ export function reverseSeg(net: Network, id: number) {
   return true;
 }
 
+/** Split a two-way road into two one-way carriageways `gap` metres apart (centre to centre), each flaring
+ *  back into the original end junctions. Returns the new segment ids, or null if the road is one-way or too short. */
+export function splitCarriageways(net: Network, id: number, gap = 14): number[] | null {
+  const s = net.segs.get(id); if (!s || !s.lanesF || !s.lanesB) return null;
+  const L = net.length(id), f = Math.min(80, L / 4);
+  if (L < 60) return null;
+  const tan = (t: number) => { const p = net.pointAt(id, Math.max(0, t - 0.005)), q = net.pointAt(id, Math.min(1, t + 0.005)), d = Math.hypot(q.x - p.x, q.y - p.y) || 1; return { x: (q.x - p.x) / d, y: (q.y - p.y) / d }; };
+  const t1 = net.tAtS(id, f), t2 = net.tAtS(id, L - f), h1 = tan(t1), h2 = tan(t2), p1 = net.pointAt(id, t1), p2 = net.pointAt(id, t2);
+  const h0 = tan(0), h3 = tan(1), A = net.nodes.get(s.a)!, B = net.nodes.get(s.b)!;
+  const keep = { type: s.type, speed: s.speed, shoulder: s.shoulder, toll: s.toll, name: s.name, median: 0 };
+  const out: number[] = [];
+  for (const side of [1, -1]) { // right of travel: forward lanes (a→b) at +1, backward lanes at -1
+    const d = (gap / 2) * side, off = (p: { x: number; y: number; z: number }, h: V2) => net.addNode(p.x - h.y * d, p.y + h.x * d, p.z);
+    const m1 = off(p1, h1), m2 = off(p2, h2), M1 = net.nodes.get(m1)!, M2 = net.nodes.get(m2)!;
+    const chord = Math.hypot(M2.x - M1.x, M2.y - M1.y) / 3, k = f / 2;
+    const pieces: [number, number, V2, V2][] = [ // each piece a→b along the original direction
+      [s.a, m1, { x: A.x + h0.x * k, y: A.y + h0.y * k }, { x: M1.x - h1.x * k, y: M1.y - h1.y * k }],
+      [m1, m2, { x: M1.x + h1.x * chord, y: M1.y + h1.y * chord }, { x: M2.x - h2.x * chord, y: M2.y - h2.y * chord }],
+      [m2, s.b, { x: M2.x + h2.x * k, y: M2.y + h2.y * k }, { x: B.x - h3.x * k, y: B.y - h3.y * k }],
+    ];
+    for (const [a, b, c1, c2] of pieces) out.push(side > 0
+      ? net.addSeg(a, b, { ...keep, lanesF: s.lanesF, lanesB: 0, useF: [...s.useF] }, c1, c2)
+      : net.addSeg(a, b, { ...keep, lanesF: 0, lanesB: s.lanesB, useB: [...s.useB] }, c1, c2));
+  }
+  net.removeSeg(id);
+  return out; // shortcut: control points are rebuilt from end tangents, so very tight curves lose some shape; split a long bend into pieces first
+}
+
 /** Give an existing road a new type and lane layout in place (geometry, name, tolls kept). False when nothing changes. */
 export function upgradeSeg(net: Network, id: number, props: SegProps): boolean {
   const s = net.segs.get(id); if (!s) return false;
