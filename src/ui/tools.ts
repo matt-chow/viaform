@@ -97,18 +97,25 @@ function roadTool(c: Ctx): ToolHandler {
     const R = S.road, one = R.oneWay;
     return { type: R.type, lanesF: R.lanesF, lanesB: one ? 0 : R.lanesB, ...(one ? { median: 0 } : {}) };
   };
-  const reset = () => { start = null; ctrl = null; update(() => { S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
+  const reset = () => { start = null; ctrl = null; update(() => { S.readout = null; S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
   reset();
   // curved mode continues smoothly out of (and into) road ends, with no control click
   const shape = (b: Anchor) => ctrl ?? (S.road.curve && start ? smoothControls(c.game.net, start, b) ?? undefined : undefined);
+  const snapLabel = (b: Anchor) => (b.node !== undefined ? 'joins junction' : b.seg ? 'joins road' : null);
   const preview = (b: Anchor) => {
-    if (!start) return;
+    if (!start) { update(() => { S.readout = { lines: [snapLabel(b) ?? 'free', `height ${b.z.toFixed(0)} m`], state: snapLabel(b) ? 'snap' : 'ok' }; }); return; }
     const tmp = new Network(), a = tmp.addNode(start.x, start.y, start.z), e = tmp.addNode(b.x, b.y, b.z);
     const [c1, c2] = controls(start, b, shape(b));
     const id = tmp.addSeg(a, e, props(), c1, c2), L = tmp.length(id);
     const cost = segCost(tmp, tmp.segs.get(id)!, (x, y) => isWater(c.game.world, x, y));
     const warn = advisories(tmp, [id]);
     const grade = L > 1 ? ((b.z - start.z) / L) * 100 : 0;
+    const bearing = ((Math.atan2(b.x - start.x, -(b.y - start.y)) * 180) / Math.PI + 360) % 360, snap = snapLabel(b);
+    const broke = !c.game.canAfford(cost);
+    S.readout = {
+      lines: [`${Math.round(L)} m · ${Math.round(bearing)}°`, `grade ${grade.toFixed(1)}% · height ${b.z.toFixed(0)} m`, money(cost) + (broke ? ' · not enough funds' : ''), ...(snap ? [snap] : []), ...(L < 1 ? ['too short'] : [])],
+      state: broke || L < 1 ? 'bad' : warn.length ? 'warn' : snap ? 'snap' : 'ok',
+    };
     update(() => { S.hint = `${Math.round(L)} m · grade ${grade.toFixed(1)}% · ${money(cost)}${shape(b) || !S.road.curve ? '' : ' · click to set the curve'}`; S.warnings = warn; });
   };
   return {
@@ -373,7 +380,11 @@ function interchangeTool(c: Ctx): ToolHandler {
     if (key !== planKey || bp !== planBp) {
       plan = planBlueprint(c.game.net, bp, placement(), replace); planKey = key; planBp = bp;
       const p = plan;
-      update(() => { S.warnings = [...p.errors, ...p.warnings]; });
+      const joined = p.ports.filter((q) => q.attach).length;
+      update(() => {
+        S.warnings = [...p.errors, ...p.warnings];
+        S.readout = { lines: [p.errors[0] ?? `${joined} of ${p.ports.length} ports join roads`, ...(p.conflicts.length && replace ? [`replaces ${p.conflicts.length} road(s)`] : [])], state: p.errors.length ? 'bad' : p.warnings.length ? 'warn' : joined ? 'snap' : 'ok' };
+      });
     }
     return plan;
   };
@@ -477,7 +488,7 @@ function trafficTool(c: Ctx): ToolHandler {
 
 export function makeTool(name: ToolName, c: Ctx): ToolHandler {
   c.r.view.zoning = name === 'zone';
-  update(() => { S.warnings = []; if (name !== 'transit') S.transit.draft = []; });
+  update(() => { S.warnings = []; S.readout = null; if (name !== 'transit') S.transit.draft = []; });
   switch (name) {
     case 'road': return roadTool(c);
     case 'bulldoze': return bulldozeTool(c);

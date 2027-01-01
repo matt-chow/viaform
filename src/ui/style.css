@@ -132,7 +132,15 @@ table.lab { width: 100%; border-collapse: collapse; font-size: 12px; margin-top:
 
 .hint { position: absolute; bottom: 116px; left: 50%; transform: translateX(-50%); max-width: 60vw; text-align: center; color: var(--dim); pointer-events: none; background: rgba(10, 13, 18, 0.7); padding: 5px 12px; border-radius: 8px; }
 .hint:empty { display: none; }
-.hint .warn { list-style: none; margin: 4px 0 0; padding: 0; color: var(--warn); font-size: 12px; }
+.warnbox { bottom: 152px; left: 50%; transform: translateX(-50%); max-width: min(520px, 80vw); padding: 4px 8px; border-color: #6a5020; }
+.warnbox .linkish { color: var(--warn); font-size: 12px; }
+.warnbox em { color: var(--dim); font-style: normal; margin-left: 6px; }
+.warnbox ul { margin: 2px 0 4px; padding-left: 22px; color: var(--warn); font-size: 12px; }
+.readout { position: fixed; left: 0; top: 0; pointer-events: none; font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; padding: 4px 8px; border-radius: 6px; background: rgba(10, 13, 18, 0.88); border-left: 3px solid #d6dde6; white-space: nowrap; z-index: 5; }
+.readout[hidden] { display: none; }
+.readout.snap { border-left-color: var(--accent); }
+.readout.warn { border-left-color: var(--warn); }
+.readout.bad { border-left-color: var(--bad); color: #f0b0a8; }
 .toasts { position: absolute; top: 56px; left: 50%; transform: translateX(-50%); display: grid; gap: 6px; pointer-events: none; }
 .toast { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px; animation: fade 6s forwards; }
 .toast.warn { border-color: #6a5020; color: var(--warn); }

@@ -17,6 +17,8 @@ export const S = {
   sel: null as Sel,
   hint: '',
   warnings: [] as string[],
+  /** Readout beside the cursor while building; state colours it. */
+  readout: null as { lines: string[]; state: 'ok' | 'snap' | 'warn' | 'bad' } | null,
   ver: 0,
 };
 

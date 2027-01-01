@@ -127,10 +127,9 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
         {view && <ViewControls ctx={ctx} onChange={force} />}
         <Inspector ctx={ctx} />
         {stats && <StatsPanel ctx={ctx} onClose={() => setStats(false)} />}
-        <div className="hint" aria-live="polite">
-          {S.hint}
-          {S.warnings.length > 0 && <ul className="warn">{S.warnings.map((w) => <li key={w}>⚠ {w}</li>)}</ul>}
-        </div>
+        <div className="hint" aria-live="polite">{S.hint}</div>
+        <Warnings />
+        <Readout host={host} />
         <div className="toasts" aria-live="polite">{game.toasts.slice(-4).map((t) => <Toast key={t.id} text={t.text} kind={t.kind} at={t.at} onDone={force} />)}</div>
       </>}
     </div>
@@ -155,6 +154,32 @@ function SubBar({ ctx, setTool }: { ctx: Ctx; setTool: (t: ToolName) => void }) 
   void ctx;
   if (!items.length) return null;
   return <div className="subbar chips">{items.map((i) => <button key={i.key} className={i.on ? 'chip on' : 'chip'} style={i.color ? { borderColor: i.color } : undefined} onClick={i.pick}>{i.label}</button>)}</div>;
+}
+
+/** Building readout that follows the cursor (positioned directly, no re-render per mouse move). */
+function Readout({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
+  const el = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const h = host.current; if (!h) return;
+    const mv = (e: PointerEvent) => { if (el.current) el.current.style.transform = `translate(${e.clientX + 18}px, ${e.clientY + 14}px)`; };
+    h.addEventListener('pointermove', mv);
+    return () => h.removeEventListener('pointermove', mv);
+  }, [host]);
+  const r = S.readout;
+  return <div ref={el} className={'readout ' + (r?.state ?? '')} hidden={!r}>{r?.lines.map((l) => <div key={l}>{l}</div>)}</div>;
+}
+
+/** Compact warnings: the first one, expandable to all. */
+function Warnings() {
+  const [open, setOpen] = useState(false);
+  const w = S.warnings;
+  if (!w.length) return null;
+  return (
+    <div className="warnbox panel" role="status">
+      <button className="linkish" aria-expanded={open} onClick={() => setOpen(!open)}>⚠ {w[0]}{w.length > 1 && <em> +{w.length - 1} {open ? '▾' : '▸'}</em>}</button>
+      {open && <ul>{w.slice(1).map((x) => <li key={x}>{x}</li>)}</ul>}
+    </div>
+  );
 }
 
 function Toast({ text, kind, at, onDone }: { text: string; kind: string; at: number; onDone: () => void }) {
