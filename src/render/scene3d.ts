@@ -66,11 +66,15 @@ export class Scene3D {
   private disc = new THREE.CircleGeometry(1, 28);
   private paint =new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, metalness: 0.25 });
   private roadMats = new Map<string, THREE.MeshStandardMaterial>();
-  private chunks = new Map<number, { sig: string; g: THREE.Group }>();
+  /** Photography: keep every chunk loaded and show full detail at any zoom. Otherwise chunks load lazily near the view. */
+  photo = false;
+  // CH-sized chunks, built lazily: g holds roads (sig = their segment versions), b/t buildings and trees (stamp = cells:net)
+  private chunks = new Map<number, { sig: string; stamp: string; g: THREE.Group; b: THREE.Group; t: THREE.Group }>();
+  private segsBy = new Map<number, number[]>(); private sigs = new Map<number, string>();
   private junctions: THREE.Object3D | null = null;
   private blds = new THREE.Group(); private trees = new THREE.Group(); private lamps = new THREE.Group();
   private veh: Record<'car' | 'bus' | 'truck', THREE.InstancedMesh | null> = { car: null, bus: null, truck: null };
-  private seen = { net: -1, cells: -1 };
+  private seen = { net: -1 };
   private roadMask: Uint8Array;
   private tmp = new THREE.Object3D(); private c = new THREE.Color();
 
@@ -104,16 +108,17 @@ export class Scene3D {
     const D = h / (2 * view.scale * Math.tan((FOV * Math.PI) / 360));
     this.cam.aspect = w / h; this.cam.near = Math.max(0.5, D * 0.05); this.cam.far = D * 1.5 + 200; this.cam.updateProjectionMatrix();
     this.cam.position.set(view.x, -view.y, D); this.cam.up.set(0, 1, 0); this.cam.lookAt(view.x, -view.y, 0);
-    if (this.seen.net !== G.net.version) { this.seen.net = G.net.version; this.buildRoads(); this.seen.cells = -1; }
-    if (this.seen.cells !== G.cellsVer) { this.seen.cells = G.cellsVer; this.buildBuildings(); this.buildTrees(); }
-    const detail = view.scale > 0.15;
-    this.trees.visible = detail; this.lamps.visible = view.scale > 0.4; this.blds.visible = view.scale > 0.08;
+    if (this.seen.net !== G.net.version) { this.seen.net = G.net.version; this.indexRoads(); }
+    const hw = w / 2 / view.scale, hh = h / 2 / view.scale;
+    this.sync(view, hw, hh);
+    const P = this.photo;
+    this.trees.visible = P || view.scale > 0.15; this.lamps.visible = P || view.scale > 0.4; this.blds.visible = P || view.scale > 0.08;
     // shadows only while the view is small enough for a sharp map
     const r = (Math.max(w, h) / 2 / view.scale) * 1.15;
     this.sun.castShadow = r < 1600;
     this.sun.position.set(view.x - r * 0.5, -view.y + r * 0.7, r * 2.2); this.sun.target.position.set(view.x, -view.y, 0);
     const sc = this.sun.shadow.camera; sc.left = sc.bottom = -r; sc.right = sc.top = r; sc.near = 1; sc.far = r * 4; sc.updateProjectionMatrix();
-    this.drawVehicles(view.scale);
+    this.drawVehicles(view.scale, (x, y) => P || (Math.abs(x - view.x) < hw + 60 && Math.abs(y - view.y) < hh + 60));
     this.gl.render(this.scene, this.cam);
   }
 
@@ -128,30 +133,63 @@ export class Scene3D {
     return { key, m };
   }
 
-  private buildRoads() {
-    const net = this.game.net, by = new Map<number, number[]>();
+  /** On network change: which segments fall in which chunk (by centre), and each chunk's road signature. */
+  private indexRoads() {
+    const net = this.game.net, by = this.segsBy;
+    by.clear(); this.sigs.clear();
     for (const s of net.segs.values()) {
       const gm = net.geo(s.id), k = Math.floor((gm.minX + gm.maxX) / 2 / CH) * 1000 + Math.floor((gm.minY + gm.maxY) / 2 / CH);
       let l = by.get(k); if (!l) by.set(k, (l = [])); l.push(s.id);
     }
-    for (const [k, ch] of this.chunks) if (!by.has(k)) { this.free(ch.g); this.chunks.delete(k); }
-    for (const [k, ids] of by) {
-      const sig = ids.map((id) => `${id}:${net.segs.get(id)!.ver}`).join(',');
-      const old = this.chunks.get(k);
-      if (old?.sig === sig) continue;
-      if (old) this.free(old.g);
-      const g = new THREE.Group(), ribbons = new Map<string, { m: THREE.Material; b: Buf }>(), concrete = new Buf();
-      const lamps: THREE.Matrix4[] = [], piers: THREE.Matrix4[] = [];
-      for (const id of ids) this.seg(net.segs.get(id)!, net.geo(id).pts, ribbons, concrete, lamps, piers);
-      for (const { m, b } of ribbons.values()) { const mesh = new THREE.Mesh(b.geo(), m); mesh.receiveShadow = true; g.add(mesh); }
-      if (concrete.pos.length) { const mesh = new THREE.Mesh(concrete.geo(), this.concrete); mesh.castShadow = mesh.receiveShadow = true; g.add(mesh); }
-      if (piers.length) g.add(this.instanced(A.PIER_GEO, piers));
-      this.root.add(g);
-      this.chunks.set(k, { sig, g });
-      if (lamps.length) { const lm = this.instanced(A.LAMP_GEO, lamps); lm.userData.chunk = k; g.userData.lamps = lm; this.lamps.add(lm); }
-    }
+    for (const [k, ids] of by) this.sigs.set(k, ids.map((id) => `${id}:${net.segs.get(id)!.ver}`).join(','));
     this.buildJunctions();
     this.buildMask();
+  }
+
+  /** Lazy loading: build stale chunks near the view, nearest first and two a frame; free chunks well outside it.
+   *  Photography builds and keeps everything. */
+  private sync(view: { x: number; y: number }, hw: number, hh: number) {
+    const G = this.game, n = Math.ceil(G.world.size / CH), stamp = `${G.cellsVer}:${G.net.version}`;
+    const near = (k: number, m: number) => {
+      const x = Math.floor(k / 1000) * CH, y = (k % 1000) * CH;
+      return this.photo || (x + CH > view.x - hw - m && x < view.x + hw + m && y + CH > view.y - hh - m && y < view.y + hh + m);
+    };
+    for (const k of [...this.chunks.keys()]) if (!near(k, CH * 2)) this.drop(k); // wider than the load margin, so edges don't thrash
+    const todo: number[] = [];
+    for (let cx = 0; cx < n; cx++) for (let cy = 0; cy < n; cy++) {
+      const k = cx * 1000 + cy, ch = this.chunks.get(k);
+      if (near(k, CH) && (!ch || ch.stamp !== stamp || ch.sig !== (this.sigs.get(k) ?? ''))) todo.push(k);
+    }
+    const d = (k: number) => Math.hypot((Math.floor(k / 1000) + 0.5) * CH - view.x, ((k % 1000) + 0.5) * CH - view.y);
+    todo.sort((a, b) => d(a) - d(b));
+    for (const k of this.photo ? todo : todo.slice(0, 2)) this.buildChunk(k, stamp);
+  }
+
+  private buildChunk(k: number, stamp: string) {
+    let ch = this.chunks.get(k);
+    if (!ch) {
+      ch = { sig: '', stamp: '', g: new THREE.Group(), b: new THREE.Group(), t: new THREE.Group() };
+      this.chunks.set(k, ch); this.root.add(ch.g); this.blds.add(ch.b); this.trees.add(ch.t);
+    }
+    const sig = this.sigs.get(k) ?? '';
+    if (ch.sig !== sig) { this.free(ch.g, false); this.buildRoadChunk(this.segsBy.get(k) ?? [], ch.g); ch.sig = sig; }
+    if (ch.stamp !== stamp) { this.free(ch.b, false); this.free(ch.t, false); this.buildBuildings(k, ch.b); this.buildTrees(k, ch.t); ch.stamp = stamp; }
+  }
+
+  private drop(k: number) {
+    const ch = this.chunks.get(k)!;
+    this.free(ch.g); this.free(ch.b, false); this.free(ch.t, false);
+    this.blds.remove(ch.b); this.trees.remove(ch.t); this.chunks.delete(k);
+  }
+
+  private buildRoadChunk(ids: number[], g: THREE.Group) {
+    const net = this.game.net, ribbons = new Map<string, { m: THREE.Material; b: Buf }>(), concrete = new Buf();
+    const lamps: THREE.Matrix4[] = [], piers: THREE.Matrix4[] = [];
+    for (const id of ids) this.seg(net.segs.get(id)!, net.geo(id).pts, ribbons, concrete, lamps, piers);
+    for (const { m, b } of ribbons.values()) { const mesh = new THREE.Mesh(b.geo(), m); mesh.receiveShadow = true; g.add(mesh); }
+    if (concrete.pos.length) { const mesh = new THREE.Mesh(concrete.geo(), this.concrete); mesh.castShadow = mesh.receiveShadow = true; g.add(mesh); }
+    if (piers.length) g.add(this.instanced(A.PIER_GEO, piers));
+    if (lamps.length) { const lm = this.instanced(A.LAMP_GEO, lamps); g.userData.lamps = lm; this.lamps.add(lm); }
   }
 
   private seg(s: SegData, all: P[], ribbons: Map<string, { m: THREE.Material; b: Buf }>, concrete: Buf, lamps: THREE.Matrix4[], piers: THREE.Matrix4[]) {
@@ -228,14 +266,21 @@ export class Scene3D {
   }
 
   // ------------------------------------------------------------------ buildings & trees
-  private buildBuildings() {
+  /** Cell indices inside chunk k. */
+  private *cellsOf(k: number) {
+    const cw = this.game.world.cw, r = (v: number) => Math.min(cw, Math.floor((v * CH) / CELL));
+    const x0 = r(Math.floor(k / 1000)), x1 = r(Math.floor(k / 1000) + 1), y0 = r(k % 1000), y1 = r((k % 1000) + 1);
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) yield y * cw + x;
+  }
+
+  private buildBuildings(k: number, out: THREE.Group) {
     const G = this.game, W = G.world, cw = W.cw, zt = G.zoneType, lvl = G.level;
     const by = new Map<THREE.BufferGeometry, { m: THREE.Matrix4; c: number }[]>();
     const put = (geo: THREE.BufferGeometry, x: number, y: number, sx: number, sy: number, h: number, c: number) => {
       this.tmp.position.set(x, y, 0); this.tmp.rotation.set(0, 0, 0); this.tmp.scale.set(sx, sy, h); this.tmp.updateMatrix();
       let l = by.get(geo); if (!l) by.set(geo, (l = [])); l.push({ m: this.tmp.matrix.clone(), c });
     };
-    for (let i = 0; i < zt.length; i++) {
+    for (const i of this.cellsOf(k)) {
       const z = zt[i], L = Math.min(4, lvl[i]);
       if (!z || !L) continue;
       const x = i % cw, y = Math.floor(i / cw), h = hash2(x, y, W.seed), h2 = hash2(y, x, W.seed + 1);
@@ -250,14 +295,13 @@ export class Scene3D {
       const ox = x * CELL + 1.5 + (CELL - 3 - size) * h2, oy = y * CELL + 1.5 + (CELL - 3 - size) * h;
       put(geo, ox + size / 2, oy + d / 2, size, d, buildingHeight(kind, L, h), wall);
     }
-    this.free(this.blds, false);
-    for (const [geo, l] of by) this.blds.add(this.instanced(geo, l.map((x) => x.m), l.map((x) => x.c)));
+    for (const [geo, l] of by) out.add(this.instanced(geo, l.map((x) => x.m), l.map((x) => x.c)));
   }
 
-  private buildTrees() {
+  private buildTrees(k: number, out: THREE.Group) {
     const G = this.game, W = G.world, cw = W.cw, zt = G.zoneType, M = this.roadMask;
     const by: THREE.Matrix4[][] = A.TREE_GEOS.map(() => []);
-    for (let i = 0; i < zt.length; i++) {
+    for (const i of this.cellsOf(k)) {
       if (!W.forest[i] || zt[i] || M[i] || W.water[i]) continue;
       const x = i % cw, y = Math.floor(i / cw), h = hash2(x, y, W.seed + 5), h2 = hash2(y, x, W.seed + 9);
       if (h > 0.7) continue; // keep the canopy a little open (and the triangle count sane)
@@ -265,12 +309,11 @@ export class Scene3D {
       this.tmp.position.set(x * CELL + 3 + h2 * 14, y * CELL + 3 + h * 20 % 14, 0); this.tmp.rotation.set(0, 0, h * 6.28); this.tmp.scale.set(k, k, k);
       this.tmp.updateMatrix(); by[Math.floor(h2 * 7) % by.length].push(this.tmp.matrix.clone());
     }
-    this.free(this.trees, false);
-    by.forEach((l, i) => { if (l.length) this.trees.add(this.instanced(A.TREE_GEOS[i], l)); });
+    by.forEach((l, i) => { if (l.length) out.add(this.instanced(A.TREE_GEOS[i], l)); });
   }
 
   // ------------------------------------------------------------------ vehicles
-  private drawVehicles(scale: number) {
+  private drawVehicles(scale: number, inView: (x: number, y: number) => boolean) {
     const F = this.game.frames, cur = F.cur;
     if (!cur) return;
     const prev = F.prev, span = Math.max(1, F.tCur - F.tPrev), t = Math.min(1, (performance.now() - F.tCur) / span);
@@ -291,7 +334,7 @@ export class Scene3D {
       if (info < 0) continue;
       let x = cur[o], y = cur[o + 1], a = cur[o + 2];
       const z = cur[o + 3];
-      if (z < TUNNEL) continue;
+      if (z < TUNNEL || !inView(x, y)) continue;
       if (prev && prev.length > o + 4 && prev[o + 4] >= 0 && Math.abs(prev[o] - x) + Math.abs(prev[o + 1] - y) < 40) {
         x = prev[o] + (x - prev[o]) * t; y = prev[o + 1] + (y - prev[o + 1]) * t;
         let d = a - prev[o + 2]; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; a = prev[o + 2] + d * t;
@@ -316,7 +359,7 @@ export class Scene3D {
   /** Remove a group's children, disposing per-chunk geometry (shared asset geometry is kept). */
   private free(g: THREE.Group, detach = true) {
     const lm = g.userData.lamps as THREE.InstancedMesh | undefined;
-    if (lm) { this.lamps.remove(lm); lm.dispose(); }
+    if (lm) { this.lamps.remove(lm); lm.dispose(); g.userData.lamps = undefined; }
     for (const c of [...g.children]) {
       g.remove(c);
       if (c instanceof THREE.InstancedMesh) c.dispose();
