@@ -91,6 +91,14 @@ function anchorMark(g: Graphics, c: Ctx, a: Anchor, scale: number) {
 }
 
 // ---------------------------------------------------------------- road
+/** A scratch copy of the roads around some points (same ids), for previewing a new road against its neighbours. */
+function previewNet(net: Network, pts: V2[], keep: (number | undefined)[]) {
+  const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y), pad = 40;
+  const segs = net.segsInRect(Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad).map((id) => net.segs.get(id)!);
+  const ids = new Set([...segs.flatMap((s) => [s.a, s.b]), ...keep.filter((n): n is number => n !== undefined)]);
+  return Network.from({ nodes: [...ids].map((id) => net.nodes.get(id)!), segs, nextId: net.nextId, names: {} });
+}
+
 /** The road tool's current settings as segment properties. */
 const roadProps = (): SegProps => {
   const R = S.road, one = R.oneWay;
@@ -157,11 +165,13 @@ function roadTool(c: Ctx): ToolHandler {
   const snapLabel = (b: Anchor) => (b.node !== undefined ? 'joins junction' : b.seg ? 'joins road' : null);
   const preview = (b: Anchor) => {
     if (!start) { update(() => { S.readout = { lines: [snapLabel(b) ?? 'free', `height ${b.z.toFixed(0)} m`], state: snapLabel(b) ? 'snap' : 'ok' }; }); return; }
-    const tmp = new Network(), a = tmp.addNode(start.x, start.y, start.z), e = tmp.addNode(b.x, b.y, b.z);
     const [c1, c2] = controls(start, b, shape(b));
+    const tmp = previewNet(c.game.net, [start, b, c1, c2], [start.node, b.node]);
+    const a = start.node ?? tmp.addNode(start.x, start.y, start.z), e = b.node ?? tmp.addNode(b.x, b.y, b.z);
     const id = tmp.addSeg(a, e, props(), c1, c2), L = tmp.length(id);
     const cost = segCost(tmp, tmp.segs.get(id)!, (x, y) => isWater(c.game.world, x, y));
-    const warn = advisories(tmp, [id]);
+    // at-grade crossings become junctions on commit when auto-join is on
+    const warn = advisories(tmp, [id]).filter((w) => !(S.road.autoJoin && w.startsWith('Crosses a road at grade')));
     const grade = L > 1 ? ((b.z - start.z) / L) * 100 : 0;
     const bearing = ((Math.atan2(b.x - start.x, -(b.y - start.y)) * 180) / Math.PI + 360) % 360, snap = snapLabel(b);
     const broke = !c.game.canAfford(cost);
