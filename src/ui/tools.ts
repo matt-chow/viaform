@@ -118,9 +118,9 @@ function upgradeTool(c: Ctx): ToolHandler {
 }
 
 function roadTool(c: Ctx): ToolHandler {
-  let start: Anchor | null = null, ctrl: V2 | null = null, hover: Anchor | null = null;
+  let start: Anchor | null = null, ctrl: V2 | null = null, hover: Anchor | null = null, dragCtrl = false;
   const props = roadProps;
-  const reset = () => { start = null; ctrl = null; update(() => { S.readout = null; S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
+  const reset = () => { start = null; ctrl = null; dragCtrl = false; update(() => { S.readout = null; S.hint = 'Click to start a road · Shift: no snapping · Ctrl: angle/grid snap'; }); };
   reset();
   // curved mode continues smoothly out of (and into) road ends, with no control click
   const shape = (b: Anchor) => ctrl ?? (S.road.curve && start ? smoothControls(c.game.net, start, b) ?? undefined : undefined);
@@ -146,15 +146,20 @@ function roadTool(c: Ctx): ToolHandler {
     down(p, e) {
       const a = resolve(c, p, e, S.road.elev, start ?? undefined);
       if (!start) { start = a; update(() => { S.hint = S.road.curve ? 'Click to place the curve control point' : 'Click to end the road (it continues from there)'; }); return true; }
+      if (ctrl && Math.hypot(p.x - ctrl.x, p.y - ctrl.y) < snapR(c)) { dragCtrl = true; return true; } // reshape before committing
       const sh = shape(a);
-      if (S.road.curve && !sh) { ctrl = { x: p.x, y: p.y }; return true; }
+      if (S.road.curve && !sh) { ctrl = { x: p.x, y: p.y }; update(() => { S.hint = 'Click to end the road · drag the white dot to reshape the curve'; }); return true; }
       const { ids, end } = buildRoad(c.game.net, start, a, props(), sh, S.road.autoJoin);
       const N = c.game.net.nodes.get(end)!;
       commit(c, ids);
       start = { x: N.x, y: N.y, z: N.z, node: end }; ctrl = null;
       return true;
     },
-    move(p, e) { hover = resolve(c, p, e, S.road.elev, start ?? undefined); preview(hover); },
+    move(p, e) {
+      if (dragCtrl) { ctrl = { x: p.x, y: p.y }; if (hover) preview(hover); return; } // the end stays where it was
+      hover = resolve(c, p, e, S.road.elev, start ?? undefined); preview(hover);
+    },
+    up() { dragCtrl = false; },
     key(e) { if (e.key === 'Escape') { reset(); return true; } return false; },
     cancel: reset,
     draw(g, scale) {
