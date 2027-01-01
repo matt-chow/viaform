@@ -204,7 +204,7 @@ function RouteInspector({ ctx, id }: { ctx: Ctx; id: number }) {
   return (
     <>
       <h3><i className="sw" style={{ background: hex(r.color) }} />{r.name}</h3>
-      <Row k="Riders (last hour)">{Math.round(riders * 4)}</Row>
+      <Row k="Riders (last hour)">{Math.round(riders)}</Row>
       <label>Name <input value={r.name} onChange={(ev) => set((x) => { x.name = ev.target.value; })} /></label>
       <label>Service <select value={r.kind} onChange={(ev) => set((x) => { x.kind = ev.target.value as RouteKind; })}>{KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}</select></label>
       <label>Vehicles <select value={r.fleet} onChange={(ev) => set((x) => { x.fleet = ev.target.value as BusRoute['fleet']; })}><option value="standard">Standard bus</option><option value="articulated">Articulated</option><option value="coach">Coach</option></select></label>

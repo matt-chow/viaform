@@ -16,7 +16,9 @@ export const PEOPLE_PER_TRIP = 4;  // one simulated trip unit stands for this ma
 const RES_PER_LEVEL = 3;
 const JOBS = [0, 0, 4, 3, 8, 2, 2]; // jobs per level by zone type
 const MAX_LEVEL = [2, 4, 7];
-const BUS_CAP = { standard: 15, articulated: 25, coach: 12 }; // trip units
+// TRAFFIC multiplies trip units; each unit then carries fewer people, so fares, tolls and bus loads stay balanced
+const TRAFFIC = 2.5, PER_UNIT = PEOPLE_PER_TRIP / TRAFFIC;
+const BUS_CAP = { standard: 15 * TRAFFIC, articulated: 25 * TRAFFIC, coach: 12 * TRAFFIC }; // trip units
 const START_MONEY = 30_000_000;
 const CREDIT = 20_000_000;
 const MILESTONES = [25_000, 50_000, 100_000, 200_000, 400_000];
@@ -29,7 +31,7 @@ const P_OTHER = norm([0, 0, 0, 0, 0, 0.1, 0.3, 0.6, 1, 1.4, 2, 2.4, 2.8, 2.6, 2.
 const P_FREIGHT = norm([0.2, 0.2, 0.2, 0.3, 0.5, 1, 1.4, 1.6, 1.7, 1.7, 1.7, 1.6, 1.5, 1.5, 1.5, 1.5, 1.4, 1.2, 0.9, 0.6, 0.4, 0.3, 0.2, 0.2]);
 // daily trip units per resident / job
 // tuned so the starting region flows with rush-hour queues: a game hour is only 240 s of road capacity
-const RATE_WORK = 0.025, RATE_OTHER = 0.032, RATE_FREIGHT = 0.012;
+const RATE_WORK = 0.025 * TRAFFIC, RATE_OTHER = 0.032 * TRAFFIC, RATE_FREIGHT = 0.012 * TRAFFIC;
 
 export interface SimSettings { accidents: boolean; roadworks: boolean; events: boolean; autoZone: boolean }
 export interface HistEntry { t: number; pop: number; jobs: number; trips: number; speed: number; delay: number; transit: number; money: number; carShare: number; vehicles: number }
@@ -370,19 +372,19 @@ export class Simulation {
     this.acc[1] += totRes * RATE_OTHER * P_OTHER[h] * k;         // home → shops/civic and back
     this.acc[2] += totJob * RATE_WORK * P_HOME[h] * k * 0.9;     // work → home
     this.acc[3] += totInd * RATE_FREIGHT * P_FREIGHT[h] * k;     // freight
-    this.acc[4] += this.gateways.length * (8 + this.pop / PEOPLE_PER_TRIP * 0.0025) * P_OTHER[h] * 24 * k; // external
+    this.acc[4] += this.gateways.length * (8 + this.pop / PEOPLE_PER_TRIP * 0.0025) * TRAFFIC * P_OTHER[h] * 24 * k; // external
     const pick = (p: number) => this.cumIdx[p][weighted(this.cum[p], this.cum[p].length, this.rng.next())];
     let guard = 0;
     // distance decay (per skim second): most commutes stay within or next to their municipality
-    while (this.acc[0] >= 1 && guard++ < 50) { this.acc[0]--; if (this.cum[0].length) { const o = pick(0); this.trip(o, this.pickDest(o, (z) => this.jobs[z], 1 / 220), VClass.Car); } }
-    while (this.acc[1] >= 1 && guard++ < 100) {
+    while (this.acc[0] >= 1 && guard++ < 50 * TRAFFIC) { this.acc[0]--; if (this.cum[0].length) { const o = pick(0); this.trip(o, this.pickDest(o, (z) => this.jobs[z], 1 / 220), VClass.Car); } }
+    while (this.acc[1] >= 1 && guard++ < 100 * TRAFFIC) {
       this.acc[1]--; if (!this.cum[1].length) continue;
       const o = pick(1), d = this.pickDest(o, (z) => this.jobsCom[z] + this.civic[z] * 3, 1 / 150);
       if (this.rng.next() < 0.5) this.trip(o, d, VClass.Car); else this.trip(d, o, VClass.Car);
     }
-    while (this.acc[2] >= 1 && guard++ < 150) { this.acc[2]--; if (this.cum[2].length) { const o = pick(2); this.trip(o, this.pickDest(o, (z) => this.res[z], 1 / 220), VClass.Car); } }
-    while (this.acc[3] >= 1 && guard++ < 200) { this.acc[3]--; if (this.cum[3].length) { const o = pick(3); this.trip(o, this.pickDest(o, (z) => this.jobsInd[z] + this.jobsCom[z] * 0.5, 1 / 500), VClass.Truck); } }
-    while (this.acc[4] >= 1 && guard++ < 250) {
+    while (this.acc[2] >= 1 && guard++ < 150 * TRAFFIC) { this.acc[2]--; if (this.cum[2].length) { const o = pick(2); this.trip(o, this.pickDest(o, (z) => this.res[z], 1 / 220), VClass.Car); } }
+    while (this.acc[3] >= 1 && guard++ < 200 * TRAFFIC) { this.acc[3]--; if (this.cum[3].length) { const o = pick(3); this.trip(o, this.pickDest(o, (z) => this.jobsInd[z] + this.jobsCom[z] * 0.5, 1 / 500), VClass.Truck); } }
+    while (this.acc[4] >= 1 && guard++ < 250 * TRAFFIC) {
       this.acc[4]--; if (!this.gateways.length) continue;
       const g = this.nz + this.rng.int(0, this.gateways.length - 1);
       const truck = this.rng.next() < 0.18 ? VClass.Truck : VClass.Car;
@@ -426,7 +428,7 @@ export class Simulation {
     const id = this.traffic.spawn(kind, r.path, sf, df, kind === VClass.Car && this.rng.next() < 0.15, tag, freeT * (1 - sf * 0.1));
     if (id < 0) {
       // shortcut: blocked spawns retry from a capped backlog, an origin-queue model would be more exact
-      if (tries < 6 && this.backlog.length < 4000) this.backlog.push({ o, d, kind, tag, tries: tries + 1 });
+      if (tries < 6 && this.backlog.length < 4000 * TRAFFIC) this.backlog.push({ o, d, kind, tag, tries: tries + 1 });
       else if (this.lab) this.lab.backlog++;
       return false;
     }
@@ -435,7 +437,7 @@ export class Simulation {
   }
 
   private retryBacklog() {
-    const n = Math.min(40, this.backlog.length);
+    const n = Math.min(40 * TRAFFIC, this.backlog.length);
     const items = this.backlog.splice(0, n);
     for (const b of items) this.spawnTrip(b.o, b.d, b.kind, b.tag, b.tries);
   }
@@ -549,11 +551,11 @@ export class Simulation {
     this.riders.set(rid, (this.riders.get(rid) ?? 0) + boarded);
     this.ridersHour.set(rid, (this.ridersHour.get(rid) ?? 0) + boarded);
     this.stopBoard.set(run.stops[i], (this.stopBoard.get(run.stops[i]) ?? 0) + boarded);
-    this.income.fares += boarded * PEOPLE_PER_TRIP * 2;
+    this.income.fares += boarded * PER_UNIT * 2;
     b.next++;
     if (b.next < n) { this.traffic.stopPi[id] = run.stopPi[b.next]; this.traffic.stopFrac[id] = run.stopFrac[b.next]; }
     else this.traffic.stopPi[id] = -1;
-    return Math.min(45, 6 + (boarded + alight) * PEOPLE_PER_TRIP * 0.4);
+    return Math.min(45, 6 + (boarded + alight) * PER_UNIT * 0.4);
   }
 
   // ---------------------------------------------------------------- incidents
@@ -589,7 +591,7 @@ export class Simulation {
     const T = this.traffic, h = this.hourOf();
     // tolls from this hour's counts, before rollHour resets them
     let tolls = 0;
-    for (const ed of T.g.edges.values()) if (ed.toll) tolls += T.edgeFlow[ed.id] * ed.toll * PEOPLE_PER_TRIP;
+    for (const ed of T.g.edges.values()) if (ed.toll) tolls += T.edgeFlow[ed.id] * ed.toll * PER_UNIT;
     T.rollHour();
     const tax = (this.pop * 25 + this.jobTotal * 15) / 24;
     const maint = this.netValue * MAINT_RATE / 24;
@@ -608,9 +610,9 @@ export class Simulation {
     let sw = 0, sv = 0;
     for (const ed of T.g.edges.values()) { const f = T.edgeFlowRate[ed.id]; sw += f; sv += f * Math.min(1, T.edgeSpeed[ed.id] / ed.speed); }
     const delay = T.delayN ? T.delaySum / T.delayN : 0; T.delaySum = 0; T.delayN = 0;
-    let transit = 0; for (const v of this.ridersHour.values()) transit += v; this.lastRiders = [...this.ridersHour]; this.ridersHour.clear();
+    let transit = 0; for (const v of this.ridersHour.values()) transit += v; this.lastRiders = [...this.ridersHour].map(([r, v]) => [r, v * PER_UNIT]); this.ridersHour.clear();
     const trips = this.carTrips + this.transitTrips;
-    this.history.push({ t: this.time, pop: this.pop, jobs: this.jobTotal, trips: this.hourTrips, speed: sw ? sv / sw : 1, delay, transit: transit * PEOPLE_PER_TRIP, money: this.money, carShare: trips ? this.carTrips / trips : 1, vehicles: T.count });
+    this.history.push({ t: this.time, pop: this.pop, jobs: this.jobTotal, trips: this.hourTrips, speed: sw ? sv / sw : 1, delay, transit: transit * PER_UNIT, money: this.money, carShare: trips ? this.carTrips / trips : 1, vehicles: T.count });
     if (this.history.length > 24 * 60) this.history.splice(0, this.history.length - 24 * 60);
     this.hourTrips = 0; this.carTrips = 0; this.transitTrips = 0;
     // abandon passengers who waited too long (an hour of game time)
