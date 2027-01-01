@@ -3,6 +3,7 @@ import { useState } from 'react';
 import type { Game } from '../game/client';
 import { ROAD_SPECS, ROAD_TYPES, defaultUse } from '../game/roads';
 import { nodeConnections } from '../game/lanegraph';
+import { reverseSeg } from '../game/edit';
 import { nameHighways } from '../game/client';
 import type { BusRoute, Control, LaneUse, RouteKind, SegData } from '../game/types';
 import { S, update } from './store';
@@ -69,7 +70,7 @@ function SegInspector({ ctx, id }: { ctx: Ctx; id: number }) {
       </select></label>
       <Row k="Lanes →"><Stepper label="lanes forward" value={s.lanesF} min={s.lanesB ? 0 : 1} max={6} onChange={(v) => setLanes('F', v)} /></Row>
       <Row k="Lanes ←"><Stepper label="lanes backward" value={s.lanesB} min={s.lanesF ? 0 : 1} max={6} onChange={(v) => setLanes('B', v)} /></Row>
-      {s.lanesF > 0 && s.lanesB > 0 || <button className="chip" onClick={() => apply((s) => { [s.a, s.b] = [s.b, s.a]; [s.c1, s.c2] = [s.c2, s.c1]; [s.lanesF, s.lanesB] = [s.lanesB, s.lanesF]; [s.useF, s.useB] = [s.useB, s.useF]; })}>⇄ Reverse direction</button>}
+      {s.lanesF !== s.lanesB && <button className="chip" onClick={() => { if (reverseSeg(net, id)) commit(ctx, [id]); }}>⇄ {s.lanesF && s.lanesB ? 'Swap sides' : 'Reverse direction'}</button>}
       <Row k="Speed limit"><Stepper label="speed limit" value={s.speed} min={20} max={130} step={10} unit=" km/h" onChange={(v) => apply((s) => { s.speed = v; })} /></Row>
       <Row k="Median"><Stepper label="median" value={s.median} min={0} max={20} unit=" m" onChange={(v) => apply((s) => { s.median = v; })} /></Row>
       <Row k="Toll"><Stepper label="toll" value={s.toll} min={0} max={20} step={0.5} onChange={(v) => apply((s) => { s.toll = v; })} /></Row>

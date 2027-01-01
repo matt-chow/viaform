@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { LaneGraph } from '../game/lanegraph';
 import { Network } from '../game/network';
-import { advisories, buildRoad, smoothControls, upgradeSeg, type Anchor } from '../game/edit';
+import { advisories, buildRoad, reverseSeg, smoothControls, upgradeSeg, type Anchor } from '../game/edit';
 
 describe('road editing', () => {
   it('joins an at-grade crossing but not a bridge', () => {
@@ -66,5 +67,19 @@ describe('road editing', () => {
     expect(upgradeSeg(net, two, { type: 'arterial', lanesF: 2, lanesB: 2 })).toBe(false);
     upgradeSeg(net, one, { type: 'collector', lanesF: 2, lanesB: 0, median: 0 });
     expect([net.segs.get(one)!.lanesF, net.segs.get(one)!.lanesB]).toEqual([0, 2]);
+  });
+
+  it('reverses one-way flow and swaps asymmetric two-way lanes', () => {
+    const net = new Network();
+    const a = net.addNode(0, 0), b = net.addNode(300, 0), c = net.addNode(600, 0);
+    const one = net.addSeg(a, b, { type: 'local', lanesF: 1, lanesB: 0 });
+    const two = net.addSeg(b, c, { type: 'arterial', lanesF: 3, lanesB: 1 });
+    const flow = () => [...LaneGraph.build(net).edges.values()].filter((e) => e.seg === one).map((e) => `${e.from}>${e.to}`);
+    expect(flow()).toEqual([`${a}>${b}`]);
+    expect(reverseSeg(net, one)).toBe(true);
+    expect(flow()).toEqual([`${b}>${a}`]);
+    reverseSeg(net, two);
+    expect([net.segs.get(two)!.lanesF, net.segs.get(two)!.lanesB]).toEqual([1, 3]);
+    expect(reverseSeg(net, net.addSeg(a, c, { type: 'local' }))).toBe(false);
   });
 });

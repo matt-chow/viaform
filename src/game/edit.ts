@@ -42,6 +42,15 @@ export function smoothControls(net: Network, a: Anchor, b: Anchor): [V2, V2] | n
   return [{ x: a.x + (c2!.x - a.x) / 3, y: a.y + (c2!.y - a.y) / 3 }, c2!];
 }
 
+/** Flip which way traffic runs (one-way), or which side has more lanes (two-way). Geometry stays put. */
+export function reverseSeg(net: Network, id: number) {
+  const s = net.segs.get(id); if (!s || s.lanesF === s.lanesB) return false;
+  [s.lanesF, s.lanesB] = [s.lanesB, s.lanesF]; [s.useF, s.useB] = [s.useB, s.useF];
+  for (const n of [s.a, s.b]) delete net.nodes.get(n)!.conn; // lane numbers changed
+  net.touchSeg(id);
+  return true;
+}
+
 /** Give an existing road a new type and lane layout in place (geometry, name, tolls kept). False when nothing changes. */
 export function upgradeSeg(net: Network, id: number, props: SegProps): boolean {
   const s = net.segs.get(id); if (!s) return false;
