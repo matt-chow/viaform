@@ -294,6 +294,7 @@ export class Renderer {
     if (!cur) return;
     const prev = F.prev, span = Math.max(1, F.tCur - F.tPrev), t = Math.min(1, (performance.now() - F.tCur) / span);
     const n = cur.length / 5, c = this.cam, boost = Math.max(1, 6 / (4.4 * c.scale)) /* cars stay >= 6 px long */, ex = this.view.exploded;
+    const hw = this.el.clientWidth / 2 / c.scale + 60, hh = this.el.clientHeight / 2 / c.scale + 60; // off-screen vehicles stay hidden
     for (let li = 0; li < 3; li++) {
       const P = this.parts[li], pc = this.veh[li];
       while (P.length < n) { const p = new Particle({ texture: Texture.WHITE, anchorX: 0.5, anchorY: 0.5, alpha: 0 }); P.push(p); pc.addParticle(p); }
@@ -308,7 +309,8 @@ export class Renderer {
           x = prev[o] + (x - prev[o]) * t; y = prev[o + 1] + (y - prev[o + 1]) * t; a = lerpAng(prev[o + 2], a, t);
         }
         if (ex) y -= z * EXPLODE;
-        const lv = levelOf(z); li = lv === 0 ? 0 : lv === 1 ? 1 : 2;
+        const lv = levelOf(z);
+        if (Math.abs(x - c.x) < hw && Math.abs(y - c.y) < hh) li = lv === 0 ? 0 : lv === 1 ? 1 : 2;
       }
       for (let k = 0; k < 3; k++) {
         const p = this.parts[k][i];
