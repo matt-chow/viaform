@@ -189,15 +189,17 @@ export class Traffic {
   private connFor(id: number, L: Lane): number {
     if (this.connLane[id] === L.id) return this.nextConn[id];
     const path = this.paths[id]!, pi = this.pi[id];
-    let res = -1;
+    let res = -1, best = -1;
     if (pi < path.length - 1) {
       const ne = path[pi + 1], nn = path[pi + 2];
-      const lanes = this.g.lanes;
+      const lanes = this.g.lanes, next = nn === undefined ? undefined : this.g.edges.get(ne)!.turnLanes.get(nn);
+      // a lane that serves the next movement, then one it may use; of those, the nearest (shortest connector),
+      // so a ramp or turn ends up in the adjacent lane rather than sweeping across to the inner one
       for (const c of L.next) {
         const to = lanes[lanes[c].to];
         if (to.edge !== ne) continue;
-        if (res < 0) res = c;
-        if (nn !== undefined && this.g.edges.get(ne)!.turnLanes.get(nn)?.includes(to.id) && this.laneOk(to, id)) { res = c; break; }
+        const ok = this.laneOk(to, id), score = (ok && (!next || next.includes(to.id)) ? 2 : ok ? 1 : 0) - lanes[c].length * 1e-4;
+        if (score > best) { best = score; res = c; }
       }
     }
     this.connLane[id] = L.id; this.nextConn[id] = res;

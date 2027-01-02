@@ -112,8 +112,8 @@ export function autoConnections(net: Network, nodeId: number): [number, number, 
     if (!outLanes.length) continue;
     const merge = feeders.length > 1 && feeders.every((f) => Math.abs(f.ang) < SHALLOW);
     if (merge) {
-      // left feeder (largest positive angle into the out edge = coming from its left) gets inner lanes
-      feeders.sort((a, b) => b.ang - a.ang);
+      // left feeder gets inner lanes: with y down a positive angle is a right turn, so the feeder from the left has the smallest
+      feeders.sort((a, b) => a.ang - b.ang);
       const P = feeders.reduce((t, f) => t + inRange.get(f)!.length, 0), p = outLanes.length;
       let C = 0;
       for (const f of feeders) {
