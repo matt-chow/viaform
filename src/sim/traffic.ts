@@ -1,6 +1,6 @@
 // Microscopic traffic: IDM car-following on ordered lanes, MOBIL-style lane changes,
 // gap acceptance at junctions, actuated/coordinated signals and ramp metering.
-import { LaneGraph, type Lane, type NodeInfo } from '../game/lanegraph';
+import { LaneGraph, SHALLOW, type Lane, type NodeInfo } from '../game/lanegraph';
 import type { Network } from '../game/network';
 import { LANE_W } from '../game/roads';
 import { polyAt } from '../game/geom';
@@ -24,7 +24,6 @@ export interface TrafficHooks {
   busStop?(id: number): number;
 }
 
-const AMBER = 3, ALLRED = 1.5;
 
 export class Traffic {
   g!: LaneGraph; net!: Network; pf = new PathFinder();
@@ -238,13 +237,17 @@ export class Traffic {
     const nd = this.g.nodes.get(C.node)!;
     const v = this.v[id];
     const lanes = this.g.lanes;
+    let rtor = false;
     if (nd.control === 'signal') {
       const st = this.sig.get(nd.id);
       if (st) {
         const inPhase = nd.phases[st.phase]?.includes(L.edge);
         if (!(inPhase && st.state === 0)) {
-          if (inPhase && st.state === 1 && (v * v) / 8 > d - 1) return true; // cannot stop for amber
-          return this.wait[id] > 180;
+          // cannot stop for the yellow at the ITE 3.05 m/s² the yellow interval is timed for
+          if (inPhase && st.state === 1 && (v * v) / 6.1 > d - 1) return true;
+          // right turn on red (UVC 11-202; MUTCD 2B.54 signs would prohibit it): after a full stop, yielding to all traffic
+          rtor = C.turn > SHALLOW && !(inPhase && st.state === 1) && v < 0.6 && d < 5 && this.wait[id] >= 1;
+          if (!rtor) return this.wait[id] > 180;
         }
       }
     } else if (nd.control === 'stop') {
@@ -263,22 +266,48 @@ export class Traffic {
     }
     // do not block the box: never forced, since entering a full lane only spreads the jam
     if (!this.hasRoom(id, C)) return false;
-    const forced = this.wait[id] > 45;
-    const myEta = d / Math.max(v, 1);
+    const forced = this.wait[id] > 45 && !rtor; // a turn on red never forces its way
+    if (!this.yields(id, C, nd, d / Math.max(v, 1), forced, false, false, rtor)) return true;
+    // MUTCD 4D.04 permissive left: on a green ball the first turner may pull in to its hold point,
+    // unless traffic from another phase is still clearing the box
+    return C.hold >= 0 && d < 5 && !C.vehs.length && this.greenFor(nd, L.edge)
+      && C.conflicts.every((k) => !lanes[k].vehs.length || this.greenFor(nd, lanes[lanes[k].from].edge));
+  }
+
+  private greenFor(nd: NodeInfo, e: number) {
+    const st = this.sig.get(nd.id);
+    return !!st && st.state === 0 && !!nd.phases[st.phase]?.includes(e);
+  }
+
+  /** Vehicle o is stopped (or stopping) at connector K's hold point, not yet cleared to turn. */
+  private holding(o: number, K: Lane) { return K.hold >= 0 && this.permit[o] !== K.id && this.s[o] <= K.hold + 0.5; }
+
+  /** Whether a vehicle about to take connector C must give way: occupied conflicts, then arrival claims (skipped with occOnly). */
+  private yields(id: number, C: Lane, nd: NodeInfo, myEta: number, forced: boolean, occOnly: boolean, meHeld: boolean, minor = false): boolean {
+    const lanes = this.g.lanes, v = this.v[id];
     for (const k of C.conflicts) {
       const K = lanes[k];
       if (K.vehs.length && !forced) {
+        // a left-turner waiting at its hold point is short of this path (of two waiting, the lower id goes first)
+        const o = K.vehs[0];
+        const waiting = this.holding(o, K) && this.greenFor(nd, lanes[K.from].edge) && !(meHeld && o < id);
         // a merging occupant far down the connector no longer blocks
-        if (C.to !== K.to || this.s[K.vehs[K.vehs.length - 1]] < K.length * 0.7) return false;
+        if (!waiting && (C.to !== K.to || this.s[K.vehs[K.vehs.length - 1]] < K.length * 0.7)) return true;
       }
-      if (K.etaStamp + 1 < this.tick || K.etaVeh === id || !this.alive[K.etaVeh] || forced) continue;
+      if (K.etaStamp + 1 < this.tick || K.etaVeh === id || !this.alive[K.etaVeh] || forced || occOnly) continue;
       const merge = C.to === K.to;
       const gapT = merge ? 1.8 : 2.6;
       if (K.eta > myEta + gapT) continue;
-      let yieldTo = K.rank > C.rank;
-      if (K.rank === C.rank) {
-        if (nd.control === 'stop') yieldTo = this.wait[K.etaVeh] > this.wait[id] && K.eta < 2;
-        else if (merge) {
+      // green traffic never gives way to a claim from a red approach (a right turn on red yields to it, not the reverse)
+      if (nd.control === 'signal' && !this.greenFor(nd, lanes[K.from].edge) && this.greenFor(nd, lanes[C.from].edge)) continue;
+      let yieldTo = minor || K.rank > C.rank;
+      if (minor) { /* yields to everyone */ }
+      else if (nd.control === 'stop') {
+        // all-way stop (UVC 11-401): first to stop goes first whatever the road class; at a tie the driver on the left yields
+        const wk = this.wait[K.etaVeh], wi = this.wait[id];
+        yieldTo = K.eta < 2 && (wk > wi + 0.3 || (Math.abs(wk - wi) <= 0.3 && this.fromRight(C, K, K.etaVeh < id)));
+      } else if (K.rank === C.rank) {
+        if (merge) {
           // zipper: waiting time earns priority, so a stopped stream is not starved by a moving one
           const sk = this.wait[K.etaVeh] * 0.5 - K.eta, si = this.wait[id] * 0.5 - myEta;
           yieldTo = sk > si || (sk === si && K.etaVeh < id);
@@ -287,17 +316,34 @@ export class Traffic {
           // both waiting at the line: first come, first served (ties by id)
           const wk = this.wait[K.etaVeh], wi = this.wait[id];
           yieldTo = wk > wi + 0.3 || (Math.abs(wk - wi) <= 0.3 && K.etaVeh < id);
-        } else if (this.wait[id] < 6) {
-          const a = lanes[C.from], b = lanes[K.from];
-          const ka = a.poly.xs.length - 1, kb = b.poly.xs.length - 1;
-          const hx = a.poly.xs[ka] - a.poly.xs[ka - 1], hy = a.poly.ys[ka] - a.poly.ys[ka - 1];
-          const kx = b.poly.xs[kb] - b.poly.xs[kb - 1], ky = b.poly.ys[kb] - b.poly.ys[kb - 1];
-          yieldTo = hx * ky - hy * kx < 0; // other approach comes from the right
-        }
+        } else if (this.wait[id] < 6) yieldTo = this.fromRight(C, K, K.etaVeh < id);
       }
-      if (yieldTo) return false;
+      if (yieldTo) return true;
     }
-    return true;
+    return false;
+  }
+
+  /** Whether K's approach comes from the right of C's; `headOn` decides opposing approaches. */
+  private fromRight(C: Lane, K: Lane, headOn: boolean) {
+    const a = this.g.lanes[C.from].poly, b = this.g.lanes[K.from].poly;
+    const ka = a.xs.length - 1, kb = b.xs.length - 1;
+    const hx = a.xs[ka] - a.xs[ka - 1], hy = a.ys[ka] - a.ys[ka - 1];
+    const kx = b.xs[kb] - b.xs[kb - 1], ky = b.ys[kb] - b.ys[kb - 1];
+    const sin = (hx * ky - hy * kx) / (Math.hypot(hx, hy) * Math.hypot(kx, ky) || 1);
+    return Math.abs(sin) < 0.2 ? headOn : sin < 0;
+  }
+
+  /** A left-turner at its hold point turns on an oncoming gap; on red it clears the box, giving way only to vehicles already in it. */
+  private mayLeaveHold(id: number, C: Lane): boolean {
+    const v = this.v[id], dh = C.hold - this.s[id];
+    if ((v * v) / 6 > dh) return true; // too close to stop comfortably: committed
+    const nd = this.g.nodes.get(C.node)!, st = this.sig.get(nd.id);
+    if (!st) return true;
+    const e = this.g.lanes[C.from].edge;
+    const red = st.state === 2 || !nd.phases[st.phase]?.includes(e);
+    // myEta 1.5 + the 2.6 s crossing margin in yields = the HCM 4.1 s critical gap for a left across oncoming traffic
+    // never forced: the signal always turns red, when it clears the box
+    return !this.yields(id, C, nd, 1.5, false, red, true);
   }
 
   /** Gap and leader speed ahead of the front vehicle of a lane. */
@@ -313,17 +359,24 @@ export class Traffic {
       if (c < 0) return [d - 1, 0, v0cap];
       const C = lanes[c];
       const v = this.v[id];
+      const go = d >= 150 || this.canEnter(id, L, C, d);
       if (d < 150) {
         const ed = this.g.edges.get(L.edge)!;
         if (d < 60) { this.approach[ed.id] = this.tick; if (this.kind[id] === VClass.Bus) this.busApproach[ed.id] = this.tick; }
         const eta = d / Math.max(v, 1);
-        // a vehicle that cannot leave (full target) must not claim the junction
-        if ((C.etaStamp !== this.tick || eta < C.eta) && this.hasRoom(id, C)) { C.eta = eta; C.etaVeh = id; C.etaStamp = this.tick; }
+        // only a vehicle cleared to enter claims the junction: one held at a red, a stop line or a full target lane must not make crossing traffic yield to it
+        if (go && (C.etaStamp !== this.tick || eta < C.eta)) { C.eta = eta; C.etaVeh = id; C.etaStamp = this.tick; }
         v0cap = Math.sqrt(C.speed * C.speed + 2 * 1.5 * Math.max(0, d - 2));
       }
-      if (d < Math.max(30, (v * v) / 5 + 18) && !this.canEnter(id, L, C, d)) return [d - 1, 0, v0cap];
+      if (!go && d < Math.max(30, (v * v) / 5 + 18)) return [d - 1, 0, v0cap];
       next = C;
-    } else next = lanes[L.to];
+    } else {
+      if (this.holding(id, L)) {
+        if (this.mayLeaveHold(id, L)) this.permit[id] = L.id;
+        else return [Math.max(0.05, L.hold - this.s[id]), 0, v0cap];
+      }
+      next = lanes[L.to];
+    }
     for (let hop = 0; next && hop < 3 && d < 250; hop++) {
       if (next.vehs.length) { const l = next.vehs[next.vehs.length - 1]; return [d + this.s[l] - PARAMS[this.kind[l]].len, this.v[l], v0cap]; }
       if (next.blockS >= 0 && this.time < next.blockUntil) return [d + next.blockS - 1, 0, v0cap];
@@ -362,11 +415,11 @@ export class Traffic {
       const nd = this.g.nodes.get(st.node)!;
       const np = nd.phases.length;
       if (nd.sync) {
-        const cyc = nd.greens.reduce((a, b) => a + b + AMBER + ALLRED, 0);
+        const cyc = nd.greens.reduce((a, b) => a + b + nd.yellow + nd.allRed, 0);
         let t = (((this.time + nd.offset) % cyc) + cyc) % cyc;
         for (let p = 0; p < np; p++) {
-          const len = nd.greens[p] + AMBER + ALLRED;
-          if (t < len) { st.phase = p; st.state = t < nd.greens[p] ? 0 : t < nd.greens[p] + AMBER ? 1 : 2; break; }
+          const len = nd.greens[p] + nd.yellow + nd.allRed;
+          if (t < len) { st.phase = p; st.state = t < nd.greens[p] ? 0 : t < nd.greens[p] + nd.yellow ? 1 : 2; break; }
           t -= len;
         }
         continue;
@@ -379,8 +432,8 @@ export class Traffic {
         const here = demand(st.phase);
         const busHold = nd.busPriority && nd.phases[st.phase].some((e) => this.busApproach[e] + 8 >= this.tick) && st.t < maxG + 12;
         if (st.t > minG && other && !busHold && (!here || st.t > maxG)) { st.state = 1; st.t = 0; }
-      } else if (st.state === 1 && st.t > AMBER) { st.state = 2; st.t = 0; }
-      else if (st.state === 2 && st.t > ALLRED) {
+      } else if (st.state === 1 && st.t > nd.yellow) { st.state = 2; st.t = 0; }
+      else if (st.state === 2 && st.t > nd.allRed) {
         let p = (st.phase + 1) % np;
         for (let k = 0; k < np && !demand(p); k++) p = (p + 1) % np;
         // bus priority: jump to a phase serving an approaching bus

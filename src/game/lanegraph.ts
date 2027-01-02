@@ -1,7 +1,7 @@
 // Directed lane graph: edge lanes + junction connector lanes, conflicts and junction control.
-import { bez, makePoly, minRadius, offsetPts, polysCross, turnAngle, type Poly, type V2 } from './geom';
+import { bez, crossAt, makePoly, minRadius, offsetPts, polysCross, turnAngle, type Poly, type V2 } from './geom';
 import type { Network } from './network';
-import { ROAD_SPECS, laneOffset, ms, segWidth } from './roads';
+import { LANE_W, ROAD_SPECS, laneOffset, ms, segWidth } from './roads';
 import { edgeId, type LaneUse, type SegData } from './types';
 
 export interface Lane {
@@ -11,7 +11,8 @@ export interface Lane {
   poly: Poly; length: number; speed: number; use: LaneUse;
   from: number; to: number;  // connector endpoints (lane ids)
   conflicts: number[]; rank: number; turn: number;
-  next: number[];            // edge lane → connector ids
+  hold: number;              // permissive left turn: where it waits short of the oncoming lanes (-1 none)
+  next: number[];           // edge lane → connector ids
   left: number; right: number;
   // dynamic state (owned by the simulation)
   vehs: number[]; eta: number; etaStamp: number; etaVeh: number; blockS: number; blockUntil: number;
@@ -27,10 +28,10 @@ export interface EdgeInfo {
 export type ResolvedControl = 'priority' | 'stop' | 'signal';
 export interface NodeInfo {
   id: number; control: ResolvedControl; inEdges: number[]; outEdges: number[]; connectors: number[];
-  phases: number[][]; greens: number[]; meter: boolean; offset: number; sync: boolean; busPriority: boolean;
+  phases: number[][]; greens: number[]; yellow: number; allRed: number; meter: boolean; offset: number; sync: boolean; busPriority: boolean;
 }
 
-const SHALLOW = 0.9; // rad (~50°): movements below this are merges/diverges, not crossings
+export const SHALLOW = 0.9; // rad (~50°): movements below this are merges/diverges, not crossings
 
 function segRank(s: SegData) { return ROAD_SPECS[s.type].rank * 10 + Math.min(4, s.lanesF + s.lanesB > 0 ? Math.max(s.lanesF, s.lanesB) : 0) + (s.ring ? 100 : 0); }
 
@@ -50,7 +51,7 @@ function mapLanes(inLanes: number[], p: number, align: 'left' | 'right', base = 
   return out;
 }
 
-interface Arm { seg: SegData; inEdge: number; outEdge: number; nIn: number; nOut: number; hIn: V2; hOut: V2; useIn: LaneUse[]; useOut: LaneUse[] }
+interface Arm { seg: SegData; inEdge: number; outEdge: number; nIn: number; nOut: number; hIn: V2; hOut: V2; useIn: LaneUse[]; useOut: LaneUse[]; ramp: V2 | null }
 
 function arms(net: Network, nodeId: number): Arm[] {
   return (net.adj.get(nodeId) ?? []).map((sid) => {
@@ -62,6 +63,7 @@ function arms(net: Network, nodeId: number): Arm[] {
       seg: s, inEdge: edgeId(sid, atB ? 0 : 1), outEdge: edgeId(sid, atB ? 1 : 0),
       nIn: atB ? s.lanesF : s.lanesB, nOut: atB ? s.lanesB : s.lanesF,
       hIn: { x: -h.x, y: -h.y }, hOut: h, useIn: atB ? s.useF : s.useB, useOut: atB ? s.useB : s.useF,
+      ramp: net.rampShift(sid, nodeId),
     };
   });
 }
@@ -77,7 +79,9 @@ export function autoConnections(net: Network, nodeId: number): [number, number, 
     if (!i.nIn || !o.nOut) continue;
     if (i === o && A.length > 1) continue; // no U-turns except at dead ends
     const ang = i === o ? -Math.PI : turnAngle(i.hIn, o.hOut);
-    if (i !== o && Math.abs(ang) > 2.6) continue; // hairpins (e.g. onto a ramp of the other carriageway)
+    // hairpins (e.g. onto a ramp of the other carriageway); a ramp at the road's edge never serves the far carriageway
+    if (i !== o && Math.abs(ang) > (i.ramp || o.ramp ? Math.PI - SHALLOW : 2.6)) continue;
+    if (i.ramp && o.ramp && i.ramp.x * o.ramp.x + i.ramp.y * o.ramp.y < 0) continue; // ramp to ramp across the road
     mvs.push({ i, o, ang });
   }
   // in-lane ranges per movement (out-edges sorted left→right)
@@ -157,9 +161,10 @@ export function trimAt(net: Network, nodeId: number, segId: number): number {
     return Math.min(L * 0.3, straight && sameShape ? 0 : 12);
   }
   // shallow merge/diverge: short taper; crossing: clear the widest road
-  const hs = ids.map((id) => net.headingFrom(id, nodeId));
+  const hs = ids.map((id) => net.headingFrom(id, nodeId)), ramp = ids.map((id) => !!net.rampShift(id, nodeId));
   let crossing = false;
   for (let i = 0; i < hs.length; i++) for (let j = i + 1; j < hs.length; j++) {
+    if (ramp[i] || ramp[j]) continue; // a ramp meets the road at its edge: a taper, not a crossing
     const c = Math.abs(hs[i].x * hs[j].y - hs[i].y * hs[j].x);
     if (c > 0.5) crossing = true;
   }
@@ -192,7 +197,7 @@ export class LaneGraph {
   private newLane(p: Partial<Lane> & { poly: Poly }): Lane {
     const l: Lane = {
       id: this.lanes.length, edge: -1, idx: 0, node: -1, length: p.poly.length, speed: 13, use: 'all',
-      from: -1, to: -1, conflicts: [], rank: 0, turn: 0, next: [], left: -1, right: -1,
+      from: -1, to: -1, conflicts: [], rank: 0, turn: 0, hold: -1, next: [], left: -1, right: -1,
       vehs: [], eta: Infinity, etaStamp: -1, etaVeh: -1, blockS: -1, blockUntil: 0, ...p,
     };
     this.lanes.push(l);
@@ -307,9 +312,31 @@ export class LaneGraph {
             phases.push(ph); greens.push(20);
           }
         }
+        // MUTCD 4D.04 permissive left (green ball, yield to oncoming): the turner may pull forward to just short of
+        // the first oncoming path it crosses. Protected lefts (no oncoming movement in the same phase) get no hold.
+        for (const i of ids) {
+          const C = g.lanes[i];
+          if (C.turn >= -SHALLOW) continue;
+          const fe = g.lanes[C.from].edge, ph = phases.find((p) => p.includes(fe));
+          if (!ph) continue;
+          let first = Infinity;
+          for (const k of C.conflicts) {
+            const K = g.lanes[k], ke = g.lanes[K.from].edge;
+            if (K.to === C.to || ke === fe || !ph.includes(ke)) continue;
+            const at = crossAt(C.poly, K.poly);
+            if (at >= 0) first = Math.min(first, at);
+          }
+          const hold = first - LANE_W / 2 - 1;
+          if (first < Infinity && hold >= 3) C.hold = hold;
+        }
       }
+      // MUTCD 4F.17 change and clearance intervals, by the ITE formulas: yellow = 1 s reaction + v / (2 x 3.05 m/s²),
+      // 3 to 6 s; red clearance = (crossing width + 6 m car) / v, at most 6 s
+      const vApp = Math.max(8, ...ins.map((e) => g.edges.get(e)!.speed));
+      const width = Math.max(0, ...ids.map((i) => g.lanes[i]).filter((C) => Math.abs(C.turn) < SHALLOW).map((C) => C.length));
+      const yellow = Math.min(6, Math.max(3, 1 + vApp / 6.1)), allRed = Math.min(6, Math.max(1, (width + 6) / vApp));
       g.nodes.set(nd.id, {
-        id: nd.id, control, inEdges: [...inEdges], outEdges: [...outEdges], connectors: ids, phases, greens,
+        id: nd.id, control, inEdges: [...inEdges], outEdges: [...outEdges], connectors: ids, phases, greens, yellow, allRed,
         meter: !!nd.meter, offset: nd.signal?.offset ?? 0, sync: !!nd.signal?.sync, busPriority: !!nd.signal?.busPriority,
       });
     }

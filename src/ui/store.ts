@@ -16,6 +16,8 @@ export const S = {
   ic: { preset: 'diamond' as PresetName | null, bp: null as Blueprint | null, opts: { ...DEFAULT_PRESET_OPTS.diamond } as PresetOpts, rot: 0, mirror: false, scale: 1, snap: true },
   capture: null as number[] | null,
   sel: null as Sel,
+  /** Extra segments picked with Shift in the select tool, for bulk edits. */
+  multi: [] as number[],
   hint: '',
   warnings: [] as string[],
   /** Readout beside the cursor while building; state colours it. */

@@ -1,6 +1,6 @@
 // Simulation worker: owns the Simulation, runs fixed DT ticks at the requested speed,
 // and streams vehicle frames and statistics to the UI thread.
-import { Simulation, HOUR } from './sim';
+import { Simulation, HOUR, PEOPLE_PER_TRIP } from './sim';
 import { DT } from './traffic';
 import type { FromWorker, ToWorker, Status } from './protocol';
 
@@ -54,7 +54,8 @@ function sendStatus() {
   const L = sim.lab;
   const status: Status = {
     time: sim.time, money: sim.money, pop: sim.pop, jobs: sim.jobTotal, mode: sim.mode, speed,
-    demand: sim.demand, income: sim.lastIncome, munis: sim.munis, vehicles: T.count, arrived: T.arrived, gaveUp: T.gaveUp,
+    demand: sim.demand, income: sim.lastIncome, munis: sim.munis.map((m) => ({ pop: m.pop * PEOPLE_PER_TRIP, jobs: m.jobs * PEOPLE_PER_TRIP, growth: m.growth })), // same units as the regional pop/jobs
+    vehicles: T.count, arrived: T.arrived, gaveUp: T.gaveUp,
     transitShare: H ? 1 - H.carShare : 0, settings: sim.settings, tickMs,
     lab: L ? { label: L.label, stage: Math.min(5, Math.floor((sim.time - L.t0) / HOUR)), progress: Math.min(1, (sim.time - L.t0) / (6 * HOUR)) } : null,
     riders: sim.lastRiders, bottlenecks: sim.bottlenecks(6),

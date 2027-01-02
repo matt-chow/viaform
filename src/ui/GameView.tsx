@@ -3,13 +3,14 @@ import { Game } from '../game/client';
 import { Renderer, type Overlay } from '../render/renderer';
 import { ROAD_SPECS, ROAD_TYPES } from '../game/roads';
 import { ZONE_COLORS, ZONE_NAMES } from '../game/types';
-import { PRESETS, PRESET_LABELS, DEFAULT_PRESET_OPTS } from '../game/presets';
+import { PRESETS, PRESET_LABELS, DEFAULT_PRESET_OPTS, makePreset, type PresetName } from '../game/presets';
 import { captureBlueprint, parseBlueprint, type Blueprint } from '../game/blueprint';
 import { deleteBlueprint, listBlueprints, saveBlueprint } from '../game/storage';
 import { DAY, HOUR } from '../sim/sim';
 import { S, update, useStore, type ToolName } from './store';
 import { makeTool, type Ctx } from './tools';
 import { Inspector, StatsPanel } from './panels';
+import { BlueprintDiagram, CrossSection, Icon } from './visuals';
 import type { Session } from './App';
 
 const hex = (c: number) => '#' + c.toString(16).padStart(6, '0');
@@ -19,16 +20,16 @@ export const clock = (t: number) => {
   return `Day ${d} · ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 };
 
-/** Bottom toolbar: each category is one tool; its sub-options sit in a strip above the bar. */
+/** Bottom toolbar, in shortcut-key order: each category is one tool; its sub-options sit in a strip above the bar. */
 const CATS: { id: ToolName; label: string; key: string; icon: string; tip: string }[] = [
-  { id: 'select', label: 'Select', key: '1', icon: '↖', tip: 'Inspect and edit roads, junctions and stops' },
-  { id: 'road', label: 'Roads', key: '2', icon: '╱', tip: 'Draw roads, ramps, bridges and tunnels' },
-  { id: 'interchange', label: 'Interchanges', key: '3', icon: '✣', tip: 'Place interchange presets and your blueprints' },
-  { id: 'zone', label: 'Zoning', key: '5', icon: '▦', tip: 'Paint residential, commercial, industrial and office zones' },
-  { id: 'transit', label: 'Transit', key: '6', icon: '◉', tip: 'Bus stops and routes' },
-  { id: 'traffic', label: 'Traffic', key: '8', icon: '⊞', tip: 'Junction control, signal timing and lane connections' },
-  { id: 'terrain', label: 'Terrain', key: '9', icon: '⛰', tip: 'Raise, lower and flatten the ground' },
-  { id: 'bulldoze', label: 'Demolish', key: '4', icon: '✕', tip: 'Remove roads and stops' },
+  { id: 'select', label: 'Select', key: '1', icon: 'select', tip: 'Inspect and edit: drag junctions and curve handles, Shift+click or Shift+drag to select several roads' },
+  { id: 'road', label: 'Roads', key: '2', icon: 'road', tip: 'Draw roads, ramps, bridges and tunnels; upgrade roads in place' },
+  { id: 'interchange', label: 'Interchanges', key: '3', icon: 'interchange', tip: 'Place interchange presets and your blueprints' },
+  { id: 'bulldoze', label: 'Demolish', key: '4', icon: 'bulldoze', tip: 'Remove roads' },
+  { id: 'zone', label: 'Zoning', key: '5', icon: 'zone', tip: 'Paint residential, commercial, industrial and office zones' },
+  { id: 'transit', label: 'Transit', key: '6', icon: 'transit', tip: 'Bus stops and routes' },
+  { id: 'traffic', label: 'Traffic', key: '8', icon: 'traffic', tip: 'Junction control, signal timing and lane connections' },
+  { id: 'terrain', label: 'Terrain', key: '9', icon: 'terrain', tip: 'Raise, lower and flatten the ground' },
 ];
 const TOOL_KEYS: Record<string, ToolName> = { ...Object.fromEntries(CATS.map((c) => [c.key, c.id])), '7': 'capture', u: 'upgrade' };
 const OVERLAYS: { id: Overlay; label: string }[] = [
@@ -52,7 +53,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
     const off = game.on(force);
     r.init(host.current!, game).then(() => {
       if (!alive) return;
-      const W = game.world; r.lookAt(W.size / 2, W.size / 2, Math.min(innerWidth, innerHeight) / W.size * 1.1);
+      const W = game.world; r.fitBox(0, 0, W.size, W.size, true); // whole region in the space between the bars
       const c = { game, r }; setCtx(c);
       if (import.meta.env.DEV) (window as unknown as { viaform: Ctx }).viaform = c; // console debugging
       update(() => { S.tool = 'select'; S.sel = null; S.capture = null; });
@@ -62,7 +63,8 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
     });
     // autosave every 2 minutes; a failure is reported, never silent
     const auto = setInterval(() => { if (game.ready) game.save().catch((e) => game.toast(`Autosave failed: ${e?.message ?? e}`, 'warn')); }, 120_000);
-    return () => { alive = false; clearInterval(auto); off(); r.destroy(); game.dispose(); };
+    // a hot reload reruns this effect with the same session: reopen the latest save, not the one the session started from
+    return () => { alive = false; clearInterval(auto); off(); r.destroy(); game.dispose(); if (game.latest) session.save = game.latest; };
   }, [session]);
 
   const setTool = (t: ToolName) => { if (!ctx) return; update(() => { S.tool = t; }); ctx.r.tool = makeTool(t, ctx); };
@@ -73,12 +75,14 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
     const kd = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.closest?.('input,textarea,select')) return;
       const k = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? ctx.game.redoEdit() : ctx.game.undoEdit(); return; }
-      if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); ctx.game.redoEdit(); return; }
+      if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); update(() => { S.warnings = []; }); e.shiftKey ? ctx.game.redoEdit() : ctx.game.undoEdit(); return; }
+      if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); update(() => { S.warnings = []; }); ctx.game.redoEdit(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Esc steps back: the tool cancels its current action first (and swallows the key); then leave the tool; then clear the selection
+      if (e.key === 'Escape' && !e.defaultPrevented) { if (S.tool !== 'select') setTool('select'); else update(() => { S.sel = null; S.multi = []; }); return; }
       const t = TOOL_KEYS[e.key]; if (t) { setTool(t); return; }
       if (e.key === ' ') { e.preventDefault(); const sp = ctx.game.status?.speed ?? 1; ctx.game.setSpeed(sp ? 0 : 1); }
-      if (e.key === 'Home') { const W = ctx.game.world; ctx.r.fitBox(0, 0, W.size, W.size); return; }
+      if (e.key === 'Home') { const W = ctx.game.world; fitFree(ctx.r, 0, 0, W.size, W.size); return; }
       if (k === 'e') { ctx.r.view.exploded = !ctx.r.view.exploded; force(); }
     };
     addEventListener('keydown', kd);
@@ -89,7 +93,7 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
   useEffect(() => {
     if (!ctx) return;
     const sel = S.sel;
-    ctx.r.view.selected = { segs: sel?.kind === 'seg' ? [sel.id] : S.capture ?? [], nodes: sel?.kind === 'node' ? [sel.id] : [] };
+    ctx.r.view.selected = { segs: S.multi.length ? S.multi : sel?.kind === 'seg' ? [sel.id] : S.capture ?? [], nodes: sel?.kind === 'node' ? [sel.id] : [] };
   });
 
   const game = ctx?.game, st = game?.status;
@@ -108,8 +112,8 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
           <span className="grow" />
           <select className="goto" aria-label="Go to" value="" onChange={(e) => {
             const v = e.target.value, W = game.world; e.target.blur(); // keep keyboard shortcuts working
-            if (v === 'all') ctx.r.fitBox(0, 0, W.size, W.size);
-            else { const m = W.munis[+v]; if (m) { ctx.r.fitBox(m.x - 900, m.y - 900, m.x + 900, m.y + 900); update(() => { S.sel = { kind: 'muni', id: +v }; }); } }
+            if (v === 'all') fitFree(ctx.r, 0, 0, W.size, W.size);
+            else { const m = W.munis[+v]; if (m) { update(() => { S.sel = { kind: 'muni', id: +v }; }); requestAnimationFrame(() => fitFree(ctx.r, m.x - 900, m.y - 900, m.x + 900, m.y + 900)); } } // after the town inspector has opened
           }}>
             <option value="" disabled>Go to…</option>
             <option value="all">Whole region (Home)</option>
@@ -118,30 +122,33 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
           <div className="speeds" role="group" aria-label="Simulation speed">
             {['❚❚', '▶', '▶▶', '▶▶▶'].map((l, i) => <button key={i} aria-pressed={st?.speed === i} className={st?.speed === i ? 'on' : ''} onClick={() => game.setSpeed(i)}>{l}</button>)}
           </div>
-          <button className="ghost" disabled={!game.canUndo} onClick={() => game.undoEdit()} title="Undo (Ctrl+Z)">↶</button>
-          <button className="ghost" disabled={!game.canRedo} onClick={() => game.redoEdit()} title="Redo (Ctrl+Y)">↷</button>
+          <button className="ghost icon" disabled={!game.canUndo} onClick={() => { update(() => { S.warnings = []; }); game.undoEdit(); }} title="Undo (Ctrl+Z)" aria-label="Undo"><Icon name="undo" size={18} /></button>
+          <button className="ghost icon" disabled={!game.canRedo} onClick={() => { update(() => { S.warnings = []; }); game.redoEdit(); }} title="Redo (Ctrl+Y)" aria-label="Redo"><Icon name="redo" size={18} /></button>
           <button className="ghost" onClick={() => game.save().then(() => game.toast('Saved')).catch((e) => game.toast(`Save failed: ${e?.message ?? e}`, 'warn'))}>Save</button>
-          <button className={stats ? 'ghost on' : 'ghost'} onClick={() => setStats(!stats)}>Stats</button>
+          <button className={stats ? 'ghost on' : 'ghost'} aria-pressed={stats} onClick={() => setStats(!stats)}><Icon name="stats" size={16} /> Stats</button>
         </header>
-        <div className="dock">
-          <SubBar ctx={ctx} setTool={setTool} />
-          <nav className="toolbar" aria-label="Tools">
-            {CATS.map((t) => {
-              const on = S.tool === t.id || (t.id === 'interchange' && S.tool === 'capture') || (t.id === 'road' && S.tool === 'upgrade');
-              return <button key={t.id} className={on ? 'tool on' : 'tool'} aria-pressed={on} title={`${t.tip} (${t.key})`} onClick={() => setTool(t.id)}><span aria-hidden>{t.icon}</span>{t.label}<kbd>{t.key}</kbd></button>;
-            })}
-            <span className="sep" />
-            <button className={view ? 'tool on' : 'tool'} aria-pressed={view} title="Overlays, layers and graphics" onClick={() => setView(!view)}><span aria-hidden>◐</span>View</button>
-          </nav>
+        <div className="hud">
+          <div className="hud-left"><ToolOptions ctx={ctx} /></div>
+          <div className="hud-mid"><div className="toasts" aria-live="polite">{game.toasts.slice(-4).map((t) => <Toast key={t.id} text={t.text} kind={t.kind} at={t.at} onDone={force} />)}</div></div>
+          <div className="hud-right"><Inspector ctx={ctx} />{stats && <StatsPanel ctx={ctx} onClose={() => setStats(false)} />}</div>
+          <div className="dock">
+            <Warnings />
+            {S.hint && <div className="hint" aria-live="polite">{S.hint}</div>}
+            <SubBar ctx={ctx} setTool={setTool} />
+            <nav className="toolbar" aria-label="Tools">
+              {CATS.map((t) => {
+                const on = S.tool === t.id || (t.id === 'interchange' && S.tool === 'capture') || (t.id === 'road' && S.tool === 'upgrade');
+                return <button key={t.id} className={on ? 'tool on' : 'tool'} aria-pressed={on} title={`${t.tip} (${t.key})`} onClick={() => setTool(t.id)}><Icon name={t.icon} />{t.label}<kbd>{t.key}</kbd></button>;
+              })}
+              <span className="sep" />
+              <div className="viewwrap">
+                <button className={view ? 'tool on' : 'tool'} aria-pressed={view} aria-expanded={view} title="Overlays, layers and graphics" onClick={() => setView(!view)}><Icon name="view" />View</button>
+                {view && <ViewControls ctx={ctx} onChange={force} />}
+              </div>
+            </nav>
+          </div>
         </div>
-        <ToolOptions ctx={ctx} />
-        {view && <ViewControls ctx={ctx} onChange={force} />}
-        <Inspector ctx={ctx} />
-        {stats && <StatsPanel ctx={ctx} onClose={() => setStats(false)} />}
-        <div className="hint" aria-live="polite">{S.hint}</div>
-        <Warnings />
         <Readout host={host} />
-        <div className="toasts" aria-live="polite">{game.toasts.slice(-4).map((t) => <Toast key={t.id} text={t.text} kind={t.kind} at={t.at} onDone={force} />)}</div>
       </>}
     </div>
   );
@@ -150,15 +157,17 @@ export function GameView({ session, onExit }: { session: Session; onExit: () => 
 /** The active category's main choices, one click each. */
 function SubBar({ ctx, setTool }: { ctx: Ctx; setTool: (t: ToolName) => void }) {
   const R = S.road, ic = S.ic;
-  let items: { key: string; label: string; on: boolean; color?: string; pick: () => void }[] = [];
+  let items: { key: string; label: string; on: boolean; color?: string; pic?: React.ReactNode; tip?: string; pick: () => void }[] = [];
   switch (S.tool) {
     case 'road': case 'upgrade': items = [
-      ...ROAD_TYPES.map((t) => ({ key: t, label: ROAD_SPECS[t].label, on: R.type === t, color: hex(ROAD_SPECS[t].color), pick: () => update(() => { R.type = t; R.lanesF = ROAD_SPECS[t].lanesF; R.lanesB = ROAD_SPECS[t].lanesB; R.oneWay = false; }) })),
-      { key: 'draw', label: '╱ Draw', on: S.tool === 'road', pick: () => setTool('road') },
-      { key: 'upg', label: '⇪ Upgrade (U)', on: S.tool === 'upgrade', pick: () => setTool('upgrade') }]; break;
+      { key: 'draw', label: 'Draw', pic: <Icon name="draw" />, on: S.tool === 'road', pick: () => setTool('road'), tip: 'Draw new roads (2)' },
+      { key: 'upg', label: 'Upgrade', pic: <Icon name="upgrade" />, on: S.tool === 'upgrade', pick: () => setTool('upgrade'), tip: 'Click or drag along roads to rebuild them as the selected type and lanes (U)' },
+      { key: 'sep', label: '', on: false, pick: () => {} },
+      ...ROAD_TYPES.map((t) => ({ key: t, label: ROAD_SPECS[t].label, on: R.type === t, pic: <CrossSection type={t} lanesF={ROAD_SPECS[t].lanesF} lanesB={ROAD_SPECS[t].lanesB} />, pick: () => update(() => { R.type = t; R.lanesF = ROAD_SPECS[t].lanesF; R.lanesB = ROAD_SPECS[t].lanesB; R.oneWay = false; }) }))]; break;
     case 'interchange': case 'capture':
-      items = [...PRESETS.map((p) => ({ key: p, label: PRESET_LABELS[p], on: S.tool === 'interchange' && ic.preset === p, pick: () => { update(() => { ic.preset = p; ic.bp = null; ic.opts = { ...DEFAULT_PRESET_OPTS[p] }; }); if (S.tool !== 'interchange') setTool('interchange'); } })),
-        { key: 'cap', label: 'Capture blueprint (7)', on: S.tool === 'capture', pick: () => setTool('capture') }];
+      items = [...PRESETS.map((p) => ({ key: p, label: PRESET_LABELS[p], on: S.tool === 'interchange' && ic.preset === p, pic: <BlueprintDiagram bp={presetThumb(p)} size={46} />, pick: () => { update(() => { ic.preset = p; ic.bp = null; ic.opts = { ...DEFAULT_PRESET_OPTS[p] }; }); if (S.tool !== 'interchange') setTool('interchange'); } })),
+        { key: 'sep', label: '', on: false, pick: () => {} },
+        { key: 'cap', label: 'Capture', pic: <Icon name="capture" />, on: S.tool === 'capture', pick: () => setTool('capture'), tip: 'Drag a box around roads to save them as a blueprint (7)' }];
       break;
     case 'zone': items = ZONE_NAMES.map((n, i) => ({ key: n, label: n, on: S.zone.zone === i, color: i ? hex(ZONE_COLORS[i]) : '#888', pick: () => update(() => { S.zone.zone = i; }) })); break;
     case 'terrain': items = (['raise', 'lower', 'flatten'] as const).map((m) => ({ key: m, label: m[0].toUpperCase() + m.slice(1), on: S.terrain.mode === m, pick: () => update(() => { S.terrain.mode = m; }) })); break;
@@ -168,20 +177,32 @@ function SubBar({ ctx, setTool }: { ctx: Ctx; setTool: (t: ToolName) => void }) 
   }
   void ctx;
   if (!items.length) return null;
-  return <div className="subbar chips">{items.map((i) => <button key={i.key} className={i.on ? 'chip on' : 'chip'} style={i.color ? { borderColor: i.color } : undefined} onClick={i.pick}>{i.label}</button>)}</div>;
+  return (
+    <div className="subbar" role="toolbar">
+      {items.map((i) => i.key === 'sep' ? <span key={i.key} className="sep" /> : i.pic
+        ? <button key={i.key} className={i.on ? 'card on' : 'card'} aria-pressed={i.on} title={i.tip ?? i.label} onClick={i.pick}>{i.pic}<span>{i.label}</span></button>
+        : <button key={i.key} className={i.on ? 'chip on' : 'chip'} aria-pressed={i.on} onClick={i.pick}>{i.color && <i className="sw" style={{ background: i.color }} />}{i.label}</button>)}
+    </div>
+  );
 }
+
+const thumbs = new Map<PresetName, Blueprint>();
+/** Preset geometry at default options, for toolbar diagrams. */
+const presetThumb = (p: PresetName) => { let b = thumbs.get(p); if (!b) thumbs.set(p, (b = makePreset(p, DEFAULT_PRESET_OPTS[p]))); return b; };
 
 /** Building readout that follows the cursor (positioned directly, no re-render per mouse move). */
 function Readout({ host }: { host: React.RefObject<HTMLDivElement | null> }) {
   const el = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const h = host.current; if (!h) return;
-    const mv = (e: PointerEvent) => { if (el.current) el.current.style.transform = `translate(${e.clientX + 18}px, ${e.clientY + 14}px)`; };
-    h.addEventListener('pointermove', mv);
-    return () => h.removeEventListener('pointermove', mv);
+    // only shown while the pointer is over the map, so it never sits at the corner before the first move
+    const mv = (e: PointerEvent) => { if (el.current) { el.current.style.transform = `translate(${e.clientX + 18}px, ${e.clientY + 14}px)`; el.current.style.visibility = 'visible'; } };
+    const out = () => { if (el.current) el.current.style.visibility = 'hidden'; };
+    h.addEventListener('pointermove', mv); h.addEventListener('pointerleave', out);
+    return () => { h.removeEventListener('pointermove', mv); h.removeEventListener('pointerleave', out); };
   }, [host]);
   const r = S.readout;
-  return <div ref={el} className={'readout ' + (r?.state ?? '')} hidden={!r}>{r?.lines.map((l) => <div key={l}>{l}</div>)}</div>;
+  return <div ref={el} className={'readout ' + (r?.state ?? '')} hidden={!r} style={{ visibility: 'hidden' }}>{r?.lines.map((l) => <div key={l}>{l}</div>)}</div>;
 }
 
 /** Compact warnings: the first one, expandable to all. */
@@ -243,6 +264,18 @@ function Num({ label, value, min, max, step = 1, onChange, unit }: { label: stri
   );
 }
 
+/** Fit a box into the map area not covered by the side panels that are open now. */
+function fitFree(r: Renderer, x0: number, y0: number, x1: number, y1: number) {
+  // by which half a panel is in, not its column: narrow layouts move the tool options to the right
+  const m = r.app.canvas.getBoundingClientRect(), mid = (m.left + m.right) / 2, I = r.inset;
+  I.left = I.right = 0;
+  for (const e of document.querySelectorAll('.hud-left > *, .hud-right > *')) {
+    const b = e.getBoundingClientRect(); if (!b.width) continue;
+    if (b.left + b.right < 2 * mid) I.left = Math.max(I.left, b.right - m.left); else I.right = Math.max(I.right, m.right - b.left);
+  }
+  r.fitBox(x0, y0, x1, y1);
+}
+
 function ToolOptions({ ctx }: { ctx: Ctx }) {
   const [bps, setBps] = useState<Blueprint[]>([]);
   const [bpName, setBpName] = useState('My interchange');
@@ -252,17 +285,17 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
   switch (S.tool) {
     case 'road': case 'upgrade': return (
       <div className="toolopts panel">
-        <h4>{ROAD_SPECS[R.type].label}</h4>
+        <div className="ophead"><CrossSection type={R.type} lanesF={R.lanesF} lanesB={R.oneWay ? 0 : R.lanesB} w={240} h={30} /><h4>{ROAD_SPECS[R.type].label}{R.oneWay ? ' · one-way' : ''} · {R.oneWay ? R.lanesF : R.lanesF + R.lanesB} lanes</h4></div>
         <Num label="Lanes →" value={R.lanesF} min={1} max={6} onChange={(v) => update(() => { R.lanesF = v; })} />
         {!R.oneWay && <Num label="Lanes ←" value={R.lanesB} min={1} max={6} onChange={(v) => update(() => { R.lanesB = v; })} />}
-        <Num label="Height" value={R.elev} min={-30} max={40} unit=" m" onChange={(v) => update(() => { R.elev = v; })} />
+        <Num label="Height (PgUp/PgDn)" value={R.elev} min={-30} max={40} unit=" m" onChange={(v) => update(() => { R.elev = v; })} />
         <div className="chips">
           {[['Tunnel', -12], ['Ground', 0], ['Bridge', 8], ['Deck 2', 15], ['Deck 3', 22]].map(([l, z]) => <button key={l} className={R.elev === z ? 'chip on' : 'chip'} onClick={() => update(() => { R.elev = z as number; })}>{l}</button>)}
         </div>
         <label className="check"><input type="checkbox" checked={R.oneWay} onChange={(e) => update(() => { R.oneWay = e.target.checked; })} /> One-way (ramps)</label>
         <label className="check"><input type="checkbox" checked={R.curve} onChange={(e) => update(() => { R.curve = e.target.checked; })} /> Curved</label>
         <label className="check"><input type="checkbox" checked={R.autoJoin} onChange={(e) => update(() => { R.autoJoin = e.target.checked; })} /> Join crossings at the same height</label>
-        <p className="small">Esc / right-click ends the chain. Heights snap to the road you start from.</p>
+        <p className="small">Click an open road end to extend it. Esc or right-click ends the chain; Ctrl snaps angles, Shift turns snapping off. Heights follow the road you start from.</p>
       </div>
     );
     case 'zone': return (
@@ -288,7 +321,8 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
       const ic = S.ic;
       return (
         <div className="toolopts panel">
-          <h4>{ic.preset ? PRESET_LABELS[ic.preset] : ic.bp?.name ?? 'Blueprint'}</h4>
+          {(ic.preset || ic.bp) && <div className="ophead big"><BlueprintDiagram bp={ic.preset ? makePreset(ic.preset, ic.opts) : ic.bp!} size={200} rot={ic.rot} mirror={ic.mirror} /></div>}
+          <h4>{ic.preset ? PRESET_LABELS[ic.preset] : ic.bp?.name ?? 'Blueprint'} <small>· white rings are connection ports</small></h4>
           {ic.preset && <>
             <label>Main road <select value={ic.opts.main} onChange={(e) => update(() => { ic.opts = { ...ic.opts, main: e.target.value as never }; })}>{ROAD_TYPES.filter((t) => t !== 'busway').map((t) => <option key={t} value={t}>{ROAD_SPECS[t].label}</option>)}</select></label>
             <label>Crossing road <select value={ic.opts.cross} onChange={(e) => update(() => { ic.opts = { ...ic.opts, cross: e.target.value as never }; })}>{ROAD_TYPES.filter((t) => t !== 'busway').map((t) => <option key={t} value={t}>{ROAD_SPECS[t].label}</option>)}</select></label>
@@ -296,7 +330,7 @@ function ToolOptions({ ctx }: { ctx: Ctx }) {
           </>}
           <Num label="Size" value={ic.scale} min={0.5} max={2} step={0.1} unit="×" onChange={(v) => update(() => { ic.scale = v; })} />
           <div className="chips">
-            <button className="chip" onClick={() => update(() => { ic.rot += Math.PI / 12; })}>⟳ Rotate</button>
+            <button className="chip" title="Rotate 15° (R)" onClick={() => update(() => { ic.rot += Math.PI / 12; })}>⟳ Rotate</button>
             <button className={ic.mirror ? 'chip on' : 'chip'} onClick={() => update(() => { ic.mirror = !ic.mirror; })}>⇋ Mirror</button>
             <label className="check"><input type="checkbox" checked={ic.snap} onChange={(e) => update(() => { ic.snap = e.target.checked; })} /> Snap to highways</label>
           </div>

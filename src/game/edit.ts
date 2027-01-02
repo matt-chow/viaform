@@ -1,6 +1,7 @@
 // Network editing operations shared by the tools: drawing roads, joining crossings, advisory checks.
 import { minRadius, type V2 } from './geom';
 import { segDefaults, type Network, type SegProps } from './network';
+import type { SegData } from './types';
 import { segWidth } from './roads';
 
 export interface Anchor { x: number; y: number; z: number; node?: number; seg?: { id: number; t: number } }
@@ -80,14 +81,26 @@ export function splitCarriageways(net: Network, id: number, gap = 14): number[] 
 }
 
 /** Give an existing road a new type and lane layout in place (geometry, name, tolls kept). False when nothing changes. */
-export function upgradeSeg(net: Network, id: number, props: SegProps): boolean {
-  const s = net.segs.get(id); if (!s) return false;
+/** Roads whose centreline enters the box between two corners (bounding boxes of long curves reach far outside it). */
+export function segsInBox(net: Network, a: V2, b: V2): number[] {
+  const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+  return net.segsInRect(x0, y0, x1, y1).filter((id) => net.geo(id).pts.some((q) => q.x >= x0 && q.x <= x1 && q.y >= y0 && q.y <= y1));
+}
+
+/** The segment as upgradeSeg would leave it, or null if nothing would change. */
+export function upgraded(s: SegData, props: SegProps): SegData | null {
   const d = segDefaults(props);
   let { lanesF, lanesB } = d;
   if (s.lanesF === 0) [lanesF, lanesB] = [lanesB, lanesF]; // a one-way drawn backwards keeps its direction
-  if (s.type === d.type && s.lanesF === lanesF && s.lanesB === lanesB) return false;
-  const lanesChanged = s.lanesF !== lanesF || s.lanesB !== lanesB;
-  Object.assign(s, { type: d.type, speed: d.speed, median: d.median, shoulder: d.shoulder, lanesF, lanesB, useF: segDefaults({ type: d.type, lanesF }).useF, useB: segDefaults({ type: d.type, lanesB }).useB });
+  if (s.type === d.type && s.lanesF === lanesF && s.lanesB === lanesB) return null;
+  return { ...s, type: d.type, speed: d.speed, median: d.median, shoulder: d.shoulder, lanesF, lanesB, useF: segDefaults({ type: d.type, lanesF }).useF, useB: segDefaults({ type: d.type, lanesB }).useB };
+}
+
+export function upgradeSeg(net: Network, id: number, props: SegProps): boolean {
+  const s = net.segs.get(id); if (!s) return false;
+  const u = upgraded(s, props); if (!u) return false;
+  const lanesChanged = s.lanesF !== u.lanesF || s.lanesB !== u.lanesB;
+  Object.assign(s, u);
   if (lanesChanged) for (const n of [s.a, s.b]) delete net.nodes.get(n)!.conn; // custom lane connections no longer match
   net.touchSeg(id);
   return true;

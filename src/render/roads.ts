@@ -106,13 +106,24 @@ function laneDetail(g: Graphics, s: SegData, pts: P[], o: RoadOpts, alpha: numbe
       g.stroke({ width: LANE_W * 0.85, color: u === 'bus' ? 0xc0503c : u === 'hov' ? 0x5a86d0 : 0x3a3f46, alpha: (u === 'closed' ? 0.9 : 0.55) * alpha });
     }
     if (!o.markings) continue;
+    // MUTCD 3A.06: broken white lane lines, 10 ft (3 m) segments with 30 ft (9 m) gaps
     for (let i = 0; i + 1 < n; i++) {
-      dashed(g, offsetPts(pts, sgn * (laneOffset(s, dir, i) + LANE_W / 2)), ex, 3, 6);
-      g.stroke({ width: 0.15, color: 0xe8ecf0, alpha: 0.55 * alpha });
+      dashed(g, offsetPts(pts, sgn * (laneOffset(s, dir, i) + LANE_W / 2)), ex, 3, 9);
+      g.stroke({ width: 0.15, color: WHITE, alpha: 0.55 * alpha });
+    }
+    // MUTCD 3B.06/3B.07: edge lines on freeways and expressways, white on the right, yellow on the left where the
+    // left edge is a median or the road is one-way (a two-way undivided road has its yellow center line there)
+    if (n && (s.type === 'motorway' || s.type === 'expressway')) {
+      const other = dir ? s.lanesF : s.lanesB;
+      path(g, offsetPts(pts, sgn * (laneOffset(s, dir, n - 1) + LANE_W / 2)), ex); g.stroke({ width: 0.15, color: WHITE, alpha: 0.55 * alpha });
+      if (!other || s.median >= 2) { path(g, offsetPts(pts, sgn * (laneOffset(s, dir, 0) - LANE_W / 2)), ex); g.stroke({ width: 0.15, color: YELLOW, alpha: 0.7 * alpha }); }
     }
   }
+  // MUTCD 3B.01: an undivided two-way road is split by a double solid yellow center line (no passing in town)
   if (o.markings && s.lanesF && s.lanesB && s.median < 2) {
-    const off = (s.median ? s.median / 2 : 0);
-    for (const k of off ? [-off, off] : [0]) { path(g, offsetPts(pts, k), ex); g.stroke({ width: 0.15, color: 0xe8c860, alpha: 0.7 * alpha }); }
+    const off = Math.max(s.median / 2, 0.15);
+    for (const k of [-off, off]) { path(g, offsetPts(pts, k), ex); g.stroke({ width: 0.12, color: YELLOW, alpha: 0.7 * alpha }); }
   }
 }
+
+const WHITE = 0xe8ecf0, YELLOW = 0xe8c860;

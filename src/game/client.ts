@@ -7,15 +7,17 @@ import { LaneGraph } from './lanegraph';
 import { PathFinder, VClass } from '../sim/pathfind';
 import { edgeId } from './types';
 import { saveGame, type SaveMeta } from './storage';
-import type { GameMode, NetData, TransitData } from './types';
+import type { GameMode, NetData, Reading, Tracked, TransitData } from './types';
 import type { FromWorker, Status, ToWorker } from '../sim/protocol';
-import type { HistEntry, LabResult, SimSave, SimSettings } from '../sim/sim';
+import { HOUR, type HistEntry, type LabResult, type SimSave, type SimSettings } from '../sim/sim';
 
 export interface EdgeData { stats: Float32Array; taz: Float32Array; tw: number; at: number }
 export interface Frames { prev: Float32Array | null; cur: Float32Array | null; tPrev: number; tCur: number; signals: Int32Array; time: number }
 export interface Toast { id: number; text: string; at: number; kind: 'info' | 'warn' }
 
 const UNDO_MAX = 40;
+/** One undo step. net null: a stops/routes edit that left the roads alone. */
+type Step = { net: NetData | null; cost: number; transit: TransitData };
 
 /** Numbers continuous motorway/expressway corridors (M1, E2, …); custom names live in net.names by corridor key. */
 export function nameHighways(net: Network) {
@@ -50,6 +52,12 @@ export function nameHighways(net: Network) {
   return out;
 }
 
+const TRACK_R = 150; // metres around a tracked junction
+export const SETTLE = HOUR / 2; // sim seconds after an edit before "after" readings count
+export const WARMUP = HOUR * 2; // sim seconds after loading before any reading counts
+const hours = (): Reading[] => Array.from({ length: 24 }, () => ({ n: 0, delay: 0, flow: 0 }));
+const mean = (xs: number[]) => xs.reduce((s, x) => s + x, 0) / xs.length;
+
 export class Game {
   worker: Worker;
   seed: number; mode: GameMode; world: World;
@@ -64,7 +72,9 @@ export class Game {
   graph: LaneGraph | null = null; private graphVer = -1;
   cellsVer = 0; netVer = 0; transitVer = 0;
   // each step keeps what the edit cost, so undo refunds it in full (not the 50% demolition rate) and redo charges it again
-  private undo: { net: NetData; cost: number }[] = []; private redo: { net: NetData; cost: number }[] = [];
+  // transit rides along in every step, so undo also restores stops a demolition removed
+  private undo: Step[] = []; private redo: Step[] = [];
+  private lastTransitKey = '';
   private costs = new Map<string, number>();
   private stopPos = new Map<number, { x: number; y: number }>();
   private subs = new Set<() => void>();
@@ -75,6 +85,7 @@ export class Game {
     this.seed = seed; this.mode = mode; this.slot = slot; this.name = name;
     this.world = generate(seed, mode).world; // terrain only; roads and zones come from the worker
     for (const e of save?.terrain ?? []) applyTerrainEdit(this.world, e);
+    this.tracked = (save?.tracked ?? []).filter((t) => t.before?.length === 24 && t.after?.length === 24); // a save is outside data: drop what is not this shape
     this.worker = new Worker(new URL('../sim/worker.ts', import.meta.url), { type: 'module' });
     this.worker.onmessage = (ev: MessageEvent<FromWorker>) => this.onMsg(ev.data);
     this.worker.onerror = (e) => this.toast(`Simulation error: ${e.message}`, 'warn');
@@ -99,6 +110,7 @@ export class Game {
         this.gateways = m.gateways; this.history = m.history; this.labResults = m.labResults;
         this.highways = nameHighways(this.net);
         this.committed = this.net.toData();
+        this.areaKeys = this.tracked.map((t) => this.areaKey(t.x, t.y));
         for (const s of this.net.segs.values()) this.costOf(s.id);
         this.cacheStops();
         this.ready = true; this.netVer++; this.cellsVer++; this.transitVer++;
@@ -109,7 +121,7 @@ export class Game {
         break; // frames are read by the renderer each animation frame, not pushed to React
       }
       case 'status': this.status = m.status; this.emit(); break;
-      case 'edges': this.edges = { stats: m.stats, taz: m.taz, tw: m.tw, at: performance.now() }; break;
+      case 'edges': this.edges = { stats: m.stats, taz: m.taz, tw: m.tw, at: performance.now() }; this.sampleTracked(); break;
       case 'cells': this.zoneType = m.zoneType; this.level = m.level; this.cellsVer++; break;
       case 'history': this.history = m.history; this.labResults = m.labResults; this.emit(); break;
       case 'toast': this.toast(m.text); break;
@@ -150,13 +162,17 @@ export class Game {
     if (!this.ready) return;
     this.highways = nameHighways(this.net);
     const cost = this.editCost();
-    this.undo.push({ net: this.committed, cost }); if (this.undo.length > UNDO_MAX) this.undo.shift();
-    this.redo = [];
+    this.undo.push({ net: this.committed, cost, transit: structuredClone(this.transit) }); if (this.undo.length > UNDO_MAX) this.undo.shift();
+    this.redo = []; this.lastTransitKey = '';
     this.send(cost);
   }
 
   private send(cost: number) {
     this.committed = this.net.toData();
+    this.tracked.forEach((t, i) => { // only an edit to the roads near a junction restarts its "after" readings
+      const k = this.areaKey(t.x, t.y); if (k === this.areaKeys[i]) return;
+      this.areaKeys[i] = k; t.changedAt = this.status?.time ?? 0; t.after = hours();
+    });
     for (const s of this.net.segs.values()) this.costOf(s.id);
     this.post({ type: 'net', net: this.committed, cost });
     if (this.fixStops()) this.setTransit(this.transit);
@@ -166,17 +182,22 @@ export class Game {
   /** Discard uncommitted changes to the working network. */
   revert() { this.net = Network.from(this.committed); this.highways = nameHighways(this.net); this.netVer++; this.emit(); }
 
-  undoEdit() {
-    const d = this.undo.pop(); if (!d) return;
-    this.redo.push({ net: this.committed, cost: d.cost });
-    this.net = Network.from(d.net); this.highways = nameHighways(this.net);
-    this.send(-d.cost);
+  /** A user edit to stops or routes: one undo step. Edits with the same key in a row (typing a name) share one step. */
+  editTransit(t: TransitData, key = '') {
+    if (!key || key !== this.lastTransitKey) {
+      this.undo.push({ net: null, cost: 0, transit: this.transit }); if (this.undo.length > UNDO_MAX) this.undo.shift();
+      this.redo = [];
+    }
+    this.lastTransitKey = key;
+    this.setTransit(t);
   }
-  redoEdit() {
-    const d = this.redo.pop(); if (!d) return;
-    this.undo.push({ net: this.committed, cost: d.cost });
-    this.net = Network.from(d.net); this.highways = nameHighways(this.net);
-    this.send(d.cost);
+
+  undoEdit() { const d = this.undo.pop(); if (d) this.restore(d, this.redo, -d.cost); }
+  redoEdit() { const d = this.redo.pop(); if (d) this.restore(d, this.undo, d.cost); }
+  private restore(d: Step, other: Step[], cost: number) {
+    other.push({ net: d.net && this.committed, cost: d.cost, transit: this.transit }); this.lastTransitKey = '';
+    if (d.net) { this.net = Network.from(d.net); this.highways = nameHighways(this.net); this.send(cost); } // transit-only steps leave the roads alone
+    this.setTransit(d.transit);
   }
   get canUndo() { return this.undo.length > 0; }
   get canRedo() { return this.redo.length > 0; }
@@ -232,29 +253,93 @@ export class Game {
   routePaths() {
     const key = this.net.version + ':' + this.transitVer;
     if (this.rp.key === key) return this.rp.paths;
-    const g = this.laneGraph(), pf = new PathFinder();
-    let m = 0; for (const e of g.edges.keys()) m = Math.max(m, e);
-    pf.setGraph(g, this.net, { speed: new Float32Array(m + 1), nodeDelay: new Float32Array(m + 1), tollWeight: 0 });
-    const stops = new Map(this.transit.stops.map((s) => [s.id, s])), out = new Map<number, number[]>();
-    for (const r of this.transit.routes) {
-      const seq = r.stops.map((id) => stops.get(id)).filter((s) => s && this.net.segs.has(s.seg));
-      const path: number[] = [];
-      for (let i = 1; i < seq.length; i++) {
-        const a = seq[i - 1]!, b = seq[i]!;
-        const starts = ([0, 1] as const).map((d) => edgeId(a.seg, d)).filter((e) => g.edges.has(e)).map((e) => [e, 0] as [number, number]);
-        const goals = new Map(([0, 1] as const).map((d) => edgeId(b.seg, d)).filter((e) => g.edges.has(e)).map((e) => [e, 0]));
-        const res = starts.length && goals.size ? pf.find(starts, goals, VClass.Bus) : null;
-        if (res) path.push(...res.path);
-      }
-      out.set(r.id, path);
-    }
+    const out = new Map<number, number[]>();
+    for (const r of this.transit.routes) out.set(r.id, this.stopLegs(r.stops).flat());
     this.rp = { key, paths: out };
     return out;
   }
 
+  private pfc: { ver: number; pf: PathFinder } | null = null;
+  /** Bus paths (lane-graph edges) between consecutive stops; an empty leg means buses cannot get from one stop to the next. */
+  stopLegs(stopIds: number[]): number[][] {
+    const g = this.laneGraph();
+    if (this.pfc?.ver !== this.net.version) {
+      const pf = new PathFinder();
+      let m = 0; for (const e of g.edges.keys()) m = Math.max(m, e);
+      pf.setGraph(g, this.net, { speed: new Float32Array(m + 1), nodeDelay: new Float32Array(m + 1), tollWeight: 0 });
+      this.pfc = { ver: this.net.version, pf };
+    }
+    const pf = this.pfc.pf, stops = new Map(this.transit.stops.map((s) => [s.id, s]));
+    const seq = stopIds.map((id) => stops.get(id)).filter((s) => s && this.net.segs.has(s.seg));
+    const legs: number[][] = [];
+    for (let i = 1; i < seq.length; i++) {
+      const a = seq[i - 1]!, b = seq[i]!;
+      const starts = ([0, 1] as const).map((d) => edgeId(a.seg, d)).filter((e) => g.edges.has(e)).map((e) => [e, 0] as [number, number]);
+      const goals = new Map(([0, 1] as const).map((d) => edgeId(b.seg, d)).filter((e) => g.edges.has(e)).map((e) => [e, 0]));
+      const res = starts.length && goals.size ? pf.find(starts, goals, VClass.Bus) : null;
+      legs.push(res ? res.path : []);
+    }
+    return legs;
+  }
+
+  tracked: Tracked[] = [];
+  private firstStats: number | undefined; // sim time of the first traffic stats since the game loaded
+  private areaKeys: string[] = []; // per tracked junction: the roads near it, to tell whether an edit touched them
+  private areaKey(x: number, y: number) {
+    const net = this.net;
+    return net.segsWithin(x, y, TRACK_R).sort((a, b) => a - b).map((id) => {
+      const s = net.segs.get(id)!, A = net.nodes.get(s.a)!, B = net.nodes.get(s.b)!;
+      return JSON.stringify([s, A.x, A.y, A.z, B.x, B.y, B.z]);
+    }).join('|');
+  }
+  /** The worst junction approach near a point, from the latest edge stats: its delay (s) and flow (veh/h). Found by area, not edge id, so it survives rebuilding the roads there. */
+  trafficNear(x: number, y: number, R = TRACK_R) {
+    const E = this.edges; if (!E) return null;
+    let delay = 0, flow = 0;
+    for (const seg of this.net.segsWithin(x, y, R)) for (const d of [0, 1]) {
+      const o = (seg * 2 + d) * 6; if (o + 4 >= E.stats.length) continue;
+      const f = E.stats[o + 1], dl = E.stats[o + 4];
+      if (f > 20 && dl > delay) { delay = dl; flow = f; } // a near-empty approach is not the bottleneck
+    }
+    return { delay, flow };
+  }
+  /** Start watching a junction; one reading per edge-stats update (every 1.5 s) goes into its averages. */
+  track(x: number, y: number, name: string) {
+    const keep = this.tracked.map((t, i) => [t, this.areaKeys[i]] as const).filter(([t]) => Math.hypot(t.x - x, t.y - y) > 100);
+    this.tracked = [...keep.map(([t]) => t), { x, y, name, changedAt: null, before: hours(), after: hours() }];
+    this.areaKeys = [...keep.map(([, k]) => k), this.areaKey(x, y)];
+    this.sampleTracked(); this.emit();
+  }
+  untrack(i: number) { this.tracked = this.tracked.filter((_, j) => j !== i); this.areaKeys = this.areaKeys.filter((_, j) => j !== i); this.emit(); }
+  private sampleTracked() {
+    if (!this.status) return; // stats can arrive before the first status, and without the clock a reading has no hour
+    const now = this.status.time, hour = Math.floor(now / HOUR) % 24;
+    this.firstStats ??= now;
+    if (now - this.firstStats < WARMUP) return; // saves hold no vehicles: roads start empty after a load and fill over a few hours
+    for (const t of this.tracked) {
+      if (t.changedAt !== null && now - t.changedAt < SETTLE) continue; // traffic is still finding the new roads, and the stats are smoothed
+      const v = this.trafficNear(t.x, t.y); if (!v?.flow) continue; // no flow: the sim is warming up after a load, not a reading
+      const a = (t.changedAt === null ? t.before : t.after)[hour]; a.n++; a.delay += v.delay; a.flow += v.flow;
+    }
+  }
+  /** Before and after averaged over the hours of the day both have readings for, each hour counted once, so rush hour is compared with rush hour. */
+  static compare(t: Tracked) {
+    const avg = (rs: Reading[]) => ({ delay: mean(rs.map((r) => r.delay / r.n)), flow: mean(rs.map((r) => r.flow / r.n)) });
+    const hs = [...Array(24).keys()].filter((h) => t.before[h].n && t.after[h].n);
+    const B = t.before.filter((r) => r.n), A = t.after.filter((r) => r.n);
+    return {
+      hours: hs.length, beforeN: B.reduce((s, r) => s + r.n, 0), afterN: A.reduce((s, r) => s + r.n, 0),
+      before: B.length ? avg(B) : null, // every hour, until there is an after to compare with
+      same: hs.length ? { before: avg(hs.map((h) => t.before[h])), after: avg(hs.map((h) => t.after[h])) } : null,
+    };
+  }
+
   async save(slot = this.slot, name = this.name): Promise<void> {
     const data = await new Promise<SimSave>((res) => { this.pendingSave = res; this.post({ type: 'save', slot }); });
+    data.tracked = this.tracked;
     const meta: SaveMeta = { slot, name, seed: this.seed, mode: this.mode, time: data.time, pop: this.status?.pop ?? 0, savedAt: Date.now() };
     await saveGame(meta, data);
+    if (slot === this.slot) this.latest = data;
   }
+  latest?: SimSave; // the last save written to this game's own slot
 }

@@ -85,7 +85,7 @@ export class Scene3D {
     this.gl.toneMapping = THREE.ACESFilmicToneMapping;
     this.canvas = this.gl.domElement;
     Object.assign(this.canvas.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
-    this.scene.background = new THREE.Color(0x8fa6b8);
+    this.scene.background = new THREE.Color(0x101418); // beyond the region edge: the same dark as the fast map
     const hemi = new THREE.HemisphereLight(0xdce8f5, 0x55603f, 1.1); hemi.position.set(0, 0, 1); // z is up
     this.scene.add(hemi, this.sun, this.sun.target, this.root);
     this.sun.castShadow = true; this.sun.shadow.mapSize.set(2048, 2048); this.sun.shadow.bias = -0.0004; this.sun.shadow.normalBias = 0.3;
@@ -141,7 +141,7 @@ export class Scene3D {
       const gm = net.geo(s.id), k = Math.floor((gm.minX + gm.maxX) / 2 / CH) * 1000 + Math.floor((gm.minY + gm.maxY) / 2 / CH);
       let l = by.get(k); if (!l) by.set(k, (l = [])); l.push(s.id);
     }
-    for (const [k, ids] of by) this.sigs.set(k, ids.map((id) => `${id}:${net.segs.get(id)!.ver}`).join(','));
+    for (const [k, ids] of by) this.sigs.set(k, ids.map((id) => net.geoSig(id)).join(','));
     this.buildJunctions();
     this.buildMask();
   }

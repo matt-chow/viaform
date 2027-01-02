@@ -1,13 +1,14 @@
 // Right-hand inspector (roads, junctions, stops, routes, towns) and the statistics drawer.
 import { useState } from 'react';
-import type { Game } from '../game/client';
 import { ROAD_SPECS, ROAD_TYPES, defaultUse } from '../game/roads';
 import { nodeConnections } from '../game/lanegraph';
-import { reverseSeg, splitCarriageways } from '../game/edit';
-import { nameHighways } from '../game/client';
+import { reverseSeg, splitCarriageways, upgradeSeg, upgraded } from '../game/edit';
+import { segCost } from '../game/costs';
+import { isWater } from '../game/world';
+import { Game, nameHighways, SETTLE as SETTLE_S } from '../game/client';
 import type { BusRoute, Control, LaneUse, RouteKind, SegData } from '../game/types';
 import { S, update } from './store';
-import { commit, type Ctx } from './tools';
+import { commit, roadProps, type Ctx } from './tools';
 import { money } from './GameView';
 
 const hex = (c: number) => '#' + c.toString(16).padStart(6, '0');
@@ -31,13 +32,45 @@ export function Inspector({ ctx }: { ctx: Ctx }) {
   const sel = S.sel, g = ctx.game;
   if (!sel) return null;
   let body: React.ReactNode = null;
-  if (sel.kind === 'seg' && g.net.segs.has(sel.id)) body = <SegInspector ctx={ctx} id={sel.id} />;
+  if (S.multi.length > 1) body = <MultiInspector ctx={ctx} />;
+  else if (sel.kind === 'seg' && g.net.segs.has(sel.id)) body = <SegInspector ctx={ctx} id={sel.id} />;
   else if (sel.kind === 'node' && g.net.nodes.has(sel.id)) body = <NodeInspector ctx={ctx} id={sel.id} />;
   else if (sel.kind === 'stop') body = <StopInspector ctx={ctx} id={sel.id} />;
   else if (sel.kind === 'route') body = <RouteInspector ctx={ctx} id={sel.id} />;
   else if (sel.kind === 'muni') body = <MuniInspector ctx={ctx} id={sel.id} />;
   if (!body) return null;
-  return <aside className="inspector panel"><button className="close ghost" aria-label="Close inspector" onClick={() => update(() => { S.sel = null; })}>✕</button>{body}</aside>;
+  return <aside className="inspector panel"><button className="close ghost" aria-label="Close inspector" onClick={() => update(() => { S.sel = null; S.multi = []; })}>✕</button>{body}</aside>;
+}
+
+// ---------------------------------------------------------------- several roads (Shift+click / Shift+drag in Select)
+function MultiInspector({ ctx }: { ctx: Ctx }) {
+  const net = ctx.game.net, ids = S.multi.filter((id) => net.segs.has(id));
+  const len = ids.reduce((a, id) => a + net.length(id), 0);
+  const types = [...new Set(ids.map((id) => ROAD_SPECS[net.segs.get(id)!.type].label))];
+  const one = ids.filter((id) => { const s = net.segs.get(id)!; return s.lanesF !== s.lanesB; });
+  const R = S.road, water = (x: number, y: number) => isWater(ctx.game.world, x, y);
+  // what "Rebuild" would do, shown on the button before it is pressed
+  const ups = ids.map((id) => [net.segs.get(id)!, upgraded(net.segs.get(id)!, roadProps())] as const).filter(([, u]) => u);
+  const upCost = ups.reduce((a, [s, u]) => a + segCost(net, u!, water) - segCost(net, s, water), 0);
+  const run = (f: (id: number) => boolean) => { const ch = ids.filter(f); if (ch.length) commit(ctx, ch); else ctx.game.toast('Nothing to change', 'warn'); };
+  return (
+    <>
+      <h3>{ids.length} roads</h3>
+      <Row k="Length">{(len / 1000).toFixed(2)} km</Row>
+      <Row k="Types">{types.join(', ')}</Row>
+      <Row k="Value">{money(ids.reduce((a, id) => a + ctx.game.costOf(id), 0))}</Row>
+      <h4>Change all</h4>
+      <button className="chip" disabled={!ups.length} title="Uses the type and lanes set in the Roads tool" onClick={() => run((id) => upgradeSeg(net, id, roadProps()))}>⇪ Rebuild as {ROAD_SPECS[R.type].label} · {R.oneWay ? R.lanesF : R.lanesF + R.lanesB} lanes</button>
+      <p className="small">{ups.length ? `Changes ${ups.length} of ${ids.length} · ${upCost >= 0 ? money(upCost) : `refund ${money(-upCost * 0.5)}`}` : 'All are already this type and lanes'}</p>
+      {one.length > 0 && <button className="chip" onClick={() => run((id) => !!reverseSeg(net, id))}>⇄ Reverse {one.length} one-way / uneven</button>}
+      <button className="chip danger" onClick={() => {
+        const ends = new Set<number>();
+        for (const id of ids) { const s = net.segs.get(id)!; ends.add(s.a); ends.add(s.b); net.removeSeg(id); }
+        ends.forEach((n) => net.pruneNode(n)); update(() => { S.multi = []; S.sel = null; }); commit(ctx);
+      }}>Demolish {ids.length} roads (Del)</button>
+      <p className="small">Shift+click adds or removes a road; Shift+drag adds every road the box touches.</p>
+    </>
+  );
 }
 
 // ---------------------------------------------------------------- road segment
@@ -63,7 +96,7 @@ function SegInspector({ ctx, id }: { ctx: Ctx; id: number }) {
       <Row k="Length">{Math.round(net.length(id))} m · {Math.round(A.z)}→{Math.round(B.z)} m high</Row>
       <Row k="Value">{money(g.costOf(id))}</Row>
       {[0, 1].map((d) => { const x = st(d as 0 | 1); if (!x || (d ? s.lanesB : s.lanesF) === 0) return null; return (
-        <Row key={d} k={d ? 'Flow ←' : 'Flow →'}>{Math.round(x.vol)} veh/h · {Math.round(x.vc * 100)}% cap · {Math.round(x.speed * 100)}% speed</Row>
+        <Row key={d} k={d ? 'Flow ←' : 'Flow →'}>{Math.round(x.vol)} veh/h · {Math.round(x.vc * 100)}% of capacity · {Math.round(x.speed * s.speed)} of {s.speed} km/h</Row>
       ); })}
       <label>Type <select value={s.type} onChange={(ev) => apply((s) => { const t = ev.target.value as SegData['type']; s.type = t; s.speed = ROAD_SPECS[t].speed; s.useF = defaultUse(s.lanesF, t); s.useB = defaultUse(s.lanesB, t); })}>
         {ROAD_TYPES.map((t) => <option key={t} value={t}>{ROAD_SPECS[t].label}</option>)}
@@ -181,12 +214,12 @@ function ConnEditor({ ctx, id }: { ctx: Ctx; id: number }) {
 function StopInspector({ ctx, id }: { ctx: Ctx; id: number }) {
   const g = ctx.game, stop = g.transit.stops.find((s) => s.id === id);
   if (!stop) return null;
-  const set = (f: (t: typeof g.transit) => void) => { const t = structuredClone(g.transit); f(t); g.setTransit(t); };
+  const set = (f: (t: typeof g.transit) => void, key = '') => { const t = structuredClone(g.transit); f(t); g.editTransit(t, key); };
   const routes = g.transit.routes.filter((r) => r.stops.includes(id));
   return (
     <>
       <h3>Stop</h3>
-      <label>Name <input value={stop.name} onChange={(ev) => set((t) => { t.stops.find((s) => s.id === id)!.name = ev.target.value; })} /></label>
+      <label>Name <input value={stop.name} onChange={(ev) => set((t) => { t.stops.find((s) => s.id === id)!.name = ev.target.value; }, `stop${id}`)} /></label>
       <label className="check"><input type="checkbox" checked={stop.terminal} onChange={(ev) => set((t) => { t.stops.find((s) => s.id === id)!.terminal = ev.target.checked; })} /> Terminal (faster boarding, transfers)</label>
       <label className="check"><input type="checkbox" checked={stop.parkRide} onChange={(ev) => set((t) => { t.stops.find((s) => s.id === id)!.parkRide = ev.target.checked; })} /> Park &amp; ride</label>
       <h4>Routes</h4>
@@ -200,21 +233,21 @@ const KINDS: { id: RouteKind; label: string }[] = [{ id: 'local', label: 'Local'
 function RouteInspector({ ctx, id }: { ctx: Ctx; id: number }) {
   const g = ctx.game, r = g.transit.routes.find((x) => x.id === id);
   if (!r) return null;
-  const set = (f: (x: BusRoute) => void) => { const t = structuredClone(g.transit); f(t.routes.find((x) => x.id === id)!); g.setTransit(t); };
+  const set = (f: (x: BusRoute) => void, key = '') => { const t = structuredClone(g.transit); f(t.routes.find((x) => x.id === id)!); g.editTransit(t, key); };
   const riders = g.status?.riders.find(([rid]) => rid === id)?.[1] ?? 0;
   const stops = new Map(g.transit.stops.map((s) => [s.id, s]));
   return (
     <>
       <h3><i className="sw" style={{ background: hex(r.color) }} />{r.name}</h3>
       <Row k="Riders (last hour)">{Math.round(riders)}</Row>
-      <label>Name <input value={r.name} onChange={(ev) => set((x) => { x.name = ev.target.value; })} /></label>
+      <label>Name <input value={r.name} onChange={(ev) => set((x) => { x.name = ev.target.value; }, `route${id}`)} /></label>
       <label>Service <select value={r.kind} onChange={(ev) => set((x) => { x.kind = ev.target.value as RouteKind; })}>{KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}</select></label>
       <label>Vehicles <select value={r.fleet} onChange={(ev) => set((x) => { x.fleet = ev.target.value as BusRoute['fleet']; })}><option value="standard">Standard bus</option><option value="articulated">Articulated</option><option value="coach">Coach</option></select></label>
       <Row k="Every"><Stepper label="headway" value={Math.round(r.headway / 60)} min={2} max={60} unit=" min" onChange={(v) => set((x) => { x.headway = v * 60; })} /></Row>
       <label className="check"><input type="checkbox" checked={r.signalPriority} onChange={(ev) => set((x) => { x.signalPriority = ev.target.checked; })} /> Signal priority</label>
       <h4>Stops</h4>
       <ol className="list">{r.stops.map((sid, i) => <li key={i}>{stops.get(sid)?.name ?? '—'}</li>)}</ol>
-      <button className="chip danger" onClick={() => { const t = structuredClone(g.transit); t.routes = t.routes.filter((x) => x.id !== id); g.setTransit(t); update(() => { S.sel = null; }); }}>Delete route</button>
+      <button className="chip danger" onClick={() => { const t = structuredClone(g.transit); t.routes = t.routes.filter((x) => x.id !== id); g.editTransit(t); update(() => { S.sel = null; }); }}>Delete route</button>
     </>
   );
 }
@@ -227,7 +260,7 @@ function MuniInspector({ ctx, id }: { ctx: Ctx; id: number }) {
       <h3>{m.name}</h3>
       <Row k="Population">{(st?.pop ?? 0).toLocaleString()}</Row>
       <Row k="Jobs">{(st?.jobs ?? 0).toLocaleString()}</Row>
-      <Row k="Growth">{st ? `${st.growth >= 0 ? '+' : ''}${(st.growth * 100).toFixed(1)}%` : '—'}</Row>
+      <Row k="Buildings grown">{st ? st.growth.toLocaleString() : '—'}</Row>
     </>
   );
 }
@@ -245,16 +278,55 @@ function Chart({ label, values, color, fmt = (v) => Math.round(v).toLocaleString
   );
 }
 
+/** More than half as much again, or a third less: the delay change says as much about demand as about the roads. */
+const unlike = (before: number, after: number) => after > before * 1.5 || after < before / 1.5;
+
+function Opportunities({ g, go }: { g: Game; go: (x: number, y: number) => void }) {
+  const st = g.status;
+  return (
+    <>
+      <p className="small">Optional. Track a slow junction, rebuild the roads there, and compare average traffic before and after.</p>
+      <h4>Slowest junctions</h4>
+      <ol className="list">
+        {(st?.bottlenecks ?? []).slice(0, 6).map((b) => (
+          <li key={b.edge} className="row">
+            <button className="linkish grow" onClick={() => { const n = g.net.nodes.get(b.node); if (n) go(n.x, n.y); if (g.net.segs.has(b.edge >> 1)) update(() => { S.sel = { kind: 'seg', id: b.edge >> 1 }; }); }}>{b.name} · {Math.round(b.delay)} s · {Math.round(b.flow)} veh/h</button>
+            <button className="chip" onClick={() => { const n = g.net.nodes.get(b.node); if (n) g.track(n.x, n.y, b.name); }} title="Average the traffic here until your next road edit, then compare with the average after it">Track</button>
+          </li>
+        ))}
+        {!st?.bottlenecks.length && <li className="small">Traffic is flowing freely.</li>}
+      </ol>
+      {g.tracked.length > 0 && <h4>Before → after (averages)</h4>}
+      <ul className="list">
+        {g.tracked.map((t, i) => {
+          const c = Game.compare(t), b = c.before, settling = t.changedAt !== null && (st?.time ?? 0) - t.changedAt < SETTLE_S;
+          return (
+            <li key={i} className="row">
+              <button className="linkish grow tracked" onClick={() => go(t.x, t.y)}>
+                <b>{t.name}</b>
+                {c.same ? <span>delay {Math.round(c.same.before.delay)} → <b className={c.same.after.delay < c.same.before.delay ? 'good' : 'bad'}>{Math.round(c.same.after.delay)} s</b> · {Math.round(c.same.before.flow)} → {Math.round(c.same.after.flow)} veh/h · same {c.hours} h of the day{unlike(c.same.before.flow, c.same.after.flow) ? ' · traffic volume changed a lot, so not like for like' : ''}{settling ? ' · settling after your edit' : ''}</span>
+                  : !b ? <span>waiting for traffic…</span>
+                  : <span>before: {Math.round(b.delay)} s · {Math.round(b.flow)} veh/h · {c.beforeN} readings · {t.changedAt === null ? 'change the roads here to compare' : settling ? 'traffic settling after your edit…' : 'after: waiting for an hour of the day "before" covers'}</span>}
+              </button>
+              <button className="ghost" aria-label={`Stop tracking ${t.name}`} onClick={() => g.untrack(i)}>✕</button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
 export function StatsPanel({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
   const g = ctx.game, st = g.status, H = g.history.slice(-96);
-  const [tab, setTab] = useState<'trend' | 'towns' | 'lab' | 'options'>(g.mode === 'lab' ? 'lab' : 'trend');
+  const [tab, setTab] = useState<'trend' | 'plan' | 'towns' | 'lab' | 'options'>(g.mode === 'lab' ? 'lab' : 'trend');
   const [label, setLabel] = useState('Design A');
   const [level, setLevel] = useState(1);
   const go = (x: number, y: number) => ctx.r.lookAt(x, y, Math.max(ctx.r.cam.scale, 1.2));
   return (
     <aside className="stats panel">
       <div className="tabs" role="tablist">
-        {(['trend', 'towns', 'lab', 'options'] as const).map((t) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{{ trend: 'Trends', towns: 'Towns', lab: 'Lab', options: 'Options' }[t]}</button>)}
+        {(['trend', 'plan', 'towns', 'lab', 'options'] as const).map((t) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{{ trend: 'Trends', plan: 'Plan', towns: 'Towns', lab: 'Lab', options: 'Options' }[t]}</button>)}
         <span className="grow" /><button className="ghost" aria-label="Close statistics" onClick={onClose}>✕</button>
       </div>
       {tab === 'trend' && <>
@@ -266,18 +338,12 @@ export function StatsPanel({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) 
         </div>}
         <Chart label="Population" values={H.map((h) => h.pop)} color="#4f8a5b" />
         <Chart label="Trips / hour" values={H.map((h) => h.trips)} color="#6a9cf0" />
-        <Chart label="Avg speed" values={H.map((h) => h.speed * 100)} color="#3fd0b0" fmt={(v) => `${Math.round(v)}%`} />
+        <Chart label="Speed vs limit" values={H.map((h) => h.speed * 100)} color="#3fd0b0" fmt={(v) => `${Math.round(v)}%`} />
         <Chart label="Avg delay" values={H.map((h) => h.delay)} color="#e0566e" fmt={(v) => `${Math.round(v)} s`} />
         <Chart label="Transit riders" values={H.map((h) => h.transit)} color="#e0a040" />
         {!g.unlimited && <Chart label="Funds" values={H.map((h) => h.money)} color="#b3a36a" fmt={money} />}
-        <h4>Worst bottlenecks</h4>
-        <ol className="list">
-          {(st?.bottlenecks ?? []).slice(0, 6).map((b) => (
-            <li key={b.edge}><button className="linkish" onClick={() => { const n = g.net.nodes.get(b.node); if (n) go(n.x, n.y); if (g.net.segs.has(b.edge >> 1)) update(() => { S.sel = { kind: 'seg', id: b.edge >> 1 }; }); }}>{b.name} · {Math.round(b.delay)} s · {Math.round(b.flow)} veh/h</button></li>
-          ))}
-          {!st?.bottlenecks.length && <li className="small">Traffic is flowing freely.</li>}
-        </ol>
       </>}
+      {tab === 'plan' && <Opportunities g={g} go={go} />}
       {tab === 'towns' && <ul className="list">
         {g.world.munis.map((m, i) => (
           <li key={m.id}><button className="linkish" onClick={() => { go(m.x, m.y); update(() => { S.sel = { kind: 'muni', id: i }; }); }}>

@@ -1,9 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import { LaneGraph } from '../game/lanegraph';
 import { Network } from '../game/network';
-import { advisories, buildRoad, reverseSeg, smoothControls, splitCarriageways, upgradeSeg, type Anchor } from '../game/edit';
+import { advisories, buildRoad, reverseSeg, segsInBox, smoothControls, splitCarriageways, upgradeSeg, type Anchor } from '../game/edit';
 
 describe('road editing', () => {
+  it('finds roads within a distance, not everything in the same grid cells', () => {
+    const net = new Network();
+    const near = net.addSeg(net.addNode(0, 0), net.addNode(10, 0), { type: 'local' });
+    net.addSeg(net.addNode(0, 180), net.addNode(10, 180), { type: 'local' }); // same 200 m cell, 180 m away
+    expect(net.segsNear(5, 0, 150).length).toBe(2);
+    expect(net.segsWithin(5, 0, 150)).toEqual([near]);
+  });
+
+  it('box-selects roads whose centreline enters the box, not ones whose curve bounds merely overlap it', () => {
+    const net = new Network();
+    const a = net.addNode(0, 0), b = net.addNode(100, 0), c = net.addNode(0, 300), d = net.addNode(400, 300);
+    const inside = net.addSeg(a, b, { type: 'local' });
+    const arc = net.addSeg(c, d, { type: 'local' }, { x: 0, y: 700 }, { x: 400, y: 700 }); // bulges away from the box
+    expect(segsInBox(net, { x: 80, y: 250 }, { x: -20, y: -20 })).toEqual([inside]); // corners in any order
+    expect(segsInBox(net, { x: 150, y: 570 }, { x: 250, y: 620 })).toEqual([arc]); // the apex, y 600
+    expect(segsInBox(net, { x: 180, y: 350 }, { x: 220, y: 450 })).toEqual([]); // inside the curve's bounds, off its centreline
+  });
+
+
   it('joins an at-grade crossing but not a bridge', () => {
     const net = new Network();
     const a = net.addNode(0, 0), b = net.addNode(200, 0);

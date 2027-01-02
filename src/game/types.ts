@@ -57,4 +57,12 @@ export interface BusRoute {
   id: number; name: string; kind: RouteKind; stops: number[]; headway: number; // seconds
   fleet: 'standard' | 'articulated' | 'coach'; color: number; signalPriority: boolean;
 }
+/** Sums of readings taken in one hour of the day. */
+export interface Reading { n: number; delay: number; flow: number }
+/** A junction the player is watching in the Plan tab. Readings by hour of day (24 each): before the first edit to roads near it, and since the latest one. */
+export interface Tracked {
+  x: number; y: number; name: string;
+  changedAt: number | null; // sim time of the latest edit near it
+  before: Reading[]; after: Reading[];
+}
 export interface TransitData { stops: Stop[]; routes: BusRoute[]; nextId: number }

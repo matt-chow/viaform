@@ -5,7 +5,7 @@ import { Network } from '../game/network';
 import { Rng } from '../game/rng';
 import { ROAD_SPECS } from '../game/roads';
 import { segCost, MAINT_RATE } from '../game/costs';
-import { edgeId, type GameMode, type NetData, type TransitData, type BusRoute } from '../game/types';
+import { edgeId, type GameMode, type NetData, type TransitData, type BusRoute, type Tracked } from '../game/types';
 import { Traffic, DT } from './traffic';
 import { VClass } from './pathfind';
 
@@ -36,13 +36,14 @@ const RATE_WORK = 0.025 * TRAFFIC, RATE_OTHER = 0.032 * TRAFFIC, RATE_FREIGHT = 
 export interface SimSettings { accidents: boolean; roadworks: boolean; events: boolean; autoZone: boolean }
 export interface HistEntry { t: number; pop: number; jobs: number; trips: number; speed: number; delay: number; transit: number; money: number; carShare: number; vehicles: number }
 export interface LabResult { label: string; level: number; throughput: number; demand: number; delay: number; backlog: number; stages: number[] }
-export interface MuniStat { pop: number; jobs: number; growth: number }
+export interface MuniStat { pop: number; jobs: number; /** buildings that have grown a level since the region opened */ growth: number }
 
 export interface SimSave {
   version: 1; seed: number; mode: GameMode; time: number; money: number;
   net: NetData; transit: TransitData; zoneType: Uint8Array; zoneDensity: Uint8Array; level: Uint8Array;
   gateways: number[]; history: HistEntry[]; settings: SimSettings; milestones: number; labResults: LabResult[];
   terrain?: TerrainEdit[]; // optional: older saves have none
+  tracked?: Tracked[]; // the UI's Plan tab; the sim only carries it
 }
 
 interface RouteRun { route: BusRoute; dir: 0 | 1; stops: number[]; path: number[]; stopPi: number[]; stopFrac: number[]; ivt: number[]; waiting: Float32Array }

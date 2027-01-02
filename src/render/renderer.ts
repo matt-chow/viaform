@@ -5,7 +5,7 @@ import { Application, Container, Graphics, Particle, ParticleContainer, Sprite, 
 import type { Game } from '../game/client';
 import { CELL } from '../game/world';
 import { hash2 } from '../game/rng';
-import { ROAD_SPECS, laneOffset, segWidth } from '../game/roads';
+import { LANE_W, ROAD_SPECS, laneOffset, segWidth } from '../game/roads';
 import { offsetPts } from '../game/geom';
 import { ZONE_COLORS, edgeDir, edgeSeg } from '../game/types';
 import { TAZ } from '../sim/sim';
@@ -78,7 +78,7 @@ export class Renderer {
   private roadChunks = new Map<number, RoadChunk>();
   private bldChunks = new Map<number, BldChunk>();
   private prevCells: { z: Uint8Array; l: Uint8Array } | null = null;
-  private seen = { net: -1, cells: -1, edges: -1, transit: -1, opts: '', labels: -1, sel: '', terrain: 0 };
+  private seen = { net: -1, cells: -1, edges: -1, transit: '', opts: '', labels: -1, sel: '', terrain: 0 };
   private el!: HTMLElement;
   private pan: { x: number; y: number; cx: number; cy: number } | null = null;
   private keys = new Set<string>();
@@ -137,16 +137,29 @@ export class Renderer {
   worldToScreen(p: WPt): WPt {
     return { x: (p.x - this.cam.x) * this.cam.scale + this.el.clientWidth / 2, y: (p.y - this.cam.y) * this.cam.scale + this.el.clientHeight / 2 };
   }
-  lookAt(x: number, y: number, scale?: number) { this.cam.x = x; this.cam.y = y; if (scale) this.cam.scale = scale; this.fly = this.zoomTo = null; }
-  /** Glide the camera so the box fills the view. */
-  fitBox(x0: number, y0: number, x1: number, y1: number) {
-    const s = Math.min(this.el.clientWidth / Math.max(50, x1 - x0), (this.el.clientHeight - 150) / Math.max(50, y1 - y0)) * 0.9;
-    this.fly = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, scale: Math.max(0.05, Math.min(12, s)) }; this.zoomTo = null;
+  lookAt(x: number, y: number, scale?: number) { this.cam = this.clamped(x, y, scale ?? this.cam.scale); this.fly = this.zoomTo = null; }
+  /** Screen space covered by the top bar and the tool dock: framing centres in what is left. */
+  inset = { top: 48, bottom: 136, left: 0, right: 0 }; // top bar; toolbar + option strip (the hint may overlay the map); side panels, set by the UI before a fit
+  /** Smallest zoom: the whole region just fits the free screen. */
+  minScale() { const size = this.game.world.size; return Math.min(this.el.clientWidth / size, (this.el.clientHeight - this.inset.top - this.inset.bottom) / size) * 0.92; }
+  /** Glide (or jump) the camera so the box fills the free screen. */
+  fitBox(x0: number, y0: number, x1: number, y1: number, instant = false) {
+    const I = this.inset, s = Math.min((this.el.clientWidth - I.left - I.right) / Math.max(50, x1 - x0), (this.el.clientHeight - I.top - I.bottom) / Math.max(50, y1 - y0)) * 0.92;
+    const dx = (I.left - I.right) / 2 / s, dy = (I.top - I.bottom) / 2 / s; // box centre goes to the middle of the free screen
+    const f = this.clamped((x0 + x1) / 2 - dx, (y0 + y1) / 2 - dy, s);
+    if (instant) { this.cam = f; this.fly = this.zoomTo = null; } else { this.fly = f; this.zoomTo = null; }
   }
-  invalidate() { this.seen.opts = ''; this.seen.net = -1; this.seen.edges = -1; this.seen.transit = -1; this.seen.sel = ''; }
+  /** A camera that keeps the world on screen: wholly inside the screen when smaller than it, otherwise no blank gutter past the edges. */
+  clamped(x: number, y: number, scale: number) {
+    const size = this.game.world.size, W = this.el.clientWidth, Hu = this.el.clientHeight - this.inset.top - this.inset.bottom;
+    const s = Math.max(this.minScale(), Math.min(12, scale)), dy = (this.inset.top - this.inset.bottom) / 2 / s;
+    const h = (span: number) => span / 2 / s, fit = (v: number, span: number) => (size * s <= span ? Math.max(size - h(span), Math.min(h(span), v)) : Math.max(h(span), Math.min(size - h(span), v)));
+    return { x: fit(x, W), y: fit(y + dy, Hu) - dy, scale: s };
+  }
+  invalidate() { this.seen.opts = ''; this.seen.net = -1; this.seen.edges = -1; this.seen.transit = ''; this.seen.sel = ''; }
 
   private bindInput() {
-    const cv = this.app.canvas, size = this.game.world.size;
+    const cv = this.app.canvas;
     const down = (e: PointerEvent) => {
       cv.setPointerCapture(e.pointerId);
       const p = this.screenToWorld(e.clientX, e.clientY);
@@ -157,8 +170,7 @@ export class Renderer {
       const p = this.screenToWorld(e.clientX, e.clientY); this.mouse = p;
       if (this.pan) {
         this.fly = null;
-        this.cam.x = Math.max(0, Math.min(size, this.pan.cx - (e.clientX - this.pan.x) / this.cam.scale));
-        this.cam.y = Math.max(0, Math.min(size, this.pan.cy - (e.clientY - this.pan.y) / this.cam.scale));
+        this.cam = this.clamped(this.pan.cx - (e.clientX - this.pan.x) / this.cam.scale, this.pan.cy - (e.clientY - this.pan.y) / this.cam.scale, this.cam.scale);
         return;
       }
       this.tool?.move?.(p, e); this.onHover?.(p);
@@ -175,7 +187,7 @@ export class Renderer {
       // pixel deltas vary by device; clamp a single notch so trackpads and wheels feel alike
       const dy = Math.max(-120, Math.min(120, e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY));
       const r = this.el.getBoundingClientRect(), from = this.zoomTo?.scale ?? this.cam.scale;
-      this.zoomTo = { scale: Math.max(0.05, Math.min(12, from * Math.exp(-dy * 0.0022 * this.zoomSens))), sx: e.clientX - r.left, sy: e.clientY - r.top };
+      this.zoomTo = { scale: Math.max(this.minScale(), Math.min(12,from * Math.exp(-dy * 0.0022 * this.zoomSens))), sx: e.clientX - r.left, sy: e.clientY - r.top };
       this.fly = null;
     };
     const kd = (e: KeyboardEvent) => {
@@ -211,14 +223,14 @@ export class Renderer {
     const sp = 700 * dt / Math.sqrt(c.scale), k = this.keys;
     if (k.has('w') || k.has('arrowup')) c.y -= sp; if (k.has('s') || k.has('arrowdown')) c.y += sp;
     if (k.has('a') || k.has('arrowleft')) c.x -= sp; if (k.has('d') || k.has('arrowright')) c.x += sp;
-    const size = g.world.size; c.x = Math.max(0, Math.min(size, c.x)); c.y = Math.max(0, Math.min(size, c.y));
+    Object.assign(c, this.clamped(c.x, c.y, c.scale));
     this.root.scale.set(c.scale);
     this.root.position.set(this.el.clientWidth / 2 - c.x * c.scale, this.el.clientHeight / 2 - c.y * c.scale);
     if (!g.ready) return;
     const opts: RoadOpts = { scale: Math.pow(2, Math.round(Math.log2(c.scale) * 2) / 2), elevColor: this.view.elevColor, exploded: this.view.exploded, markings: c.scale >= 2.2 };
     const ok = `${opts.scale}|${opts.elevColor}|${opts.exploded}|${opts.markings}`;
     if (ok !== this.seen.opts) { this.seen.opts = ok; for (const ch of this.roadChunks.values()) ch.sig = ''; this.seen.net = -1; this.seen.labels = -1; }
-    if (this.seen.net !== g.net.version) { this.seen.net = g.net.version; this.buildRoads(opts); this.seen.edges = -1; this.seen.transit = -1; this.seen.sel = ''; }
+    if (this.seen.net !== g.net.version) { this.seen.net = g.net.version; this.buildRoads(opts); this.seen.edges = -1; this.seen.transit = ''; this.seen.sel = ''; }
     if (this.seen.terrain !== g.terrainVer) { // the ground was reshaped: redraw the relief
       this.seen.terrain = g.terrainVer;
       const old = this.terrain.texture; this.terrain.texture = Texture.from(terrainCanvas(g.world).canvas); old.destroy(true);
@@ -227,7 +239,8 @@ export class Renderer {
     if (this.seen.cells !== g.cellsVer) { this.seen.cells = g.cellsVer; this.buildCells(); }
     const ea = g.edges?.at ?? 0;
     if (this.seen.edges !== ea) { this.seen.edges = ea; this.drawOverlay(); }
-    if (this.seen.transit !== g.transitVer) { this.seen.transit = g.transitVer; this.drawTransit(); }
+    const tk = `${g.transitVer}|${g.net.version}|${Math.round(Math.log2(c.scale) * 2)}`; // line and stop sizes follow the zoom, paths follow the roads
+    if (this.seen.transit !== tk) { this.seen.transit = tk; this.drawTransit(); }
     const selKey = JSON.stringify(this.view.selected);
     if (this.seen.sel !== selKey) { this.seen.sel = selKey; this.drawSelection(); }
     if (this.seen.labels !== g.netVer) { this.seen.labels = g.netVer; this.buildLabels(); }
@@ -288,7 +301,7 @@ export class Renderer {
     }
     for (const [k, ch] of this.roadChunks) if (!by.has(k)) { this.freeChunk(ch); this.roadChunks.delete(k); }
     for (const [k, ids] of by) {
-      const sig = ids.map((id) => `${id}:${net.segs.get(id)!.ver}`).join(',');
+      const sig = ids.map((id) => net.geoSig(id)).join(',');
       const old = this.roadChunks.get(k);
       if (old && old.sig === sig) continue;
       if (old) this.freeChunk(old);
@@ -325,7 +338,8 @@ export class Renderer {
         const h = hash2(x, y, W.seed), h2 = hash2(y, x, W.seed + 1);
         if (!z) { if (W.forest[i] && !W.water[i]) trees(ch.det, X, Y, h, h2, 2 + ((h * 3) | 0)); continue; }
         ch.tint.rect(X, Y, CELL, CELL).fill(ZONE_COLORS[z]);
-        const L = lvl[i]; if (!L) continue;
+        const L = lvl[i];
+        if (!L) { ch.tint.rect(X + 4, Y + 4, CELL - 8, CELL - 8).fill({ color: 0x101418, alpha: 0.7 }); continue; } // zoned but not built yet: hollow square
         const base = ZONE_COLORS[z], k = 0.35 + Math.min(4, L) * 0.08;
         const col = shade(base, k), roof = shade(base, k + 0.18), dark = 0x181c21;
         const size = Math.min(CELL - 3, [0, 8, 12, 16, 18][Math.min(4, L)] + h * 3);
@@ -400,6 +414,17 @@ export class Renderer {
     if (this.cam.scale < 0.5) return;
     const graph = G.laneGraph(), S = G.frames.signals, c = this.cam;
     const hw = this.el.clientWidth / 2 / c.scale + 60, hh = this.el.clientHeight / 2 / c.scale + 60;
+    // MUTCD 3B.16: a solid white stop line across the approach lanes at signals and stop signs
+    if (c.scale >= 2.2) for (const info of graph.nodes.values()) {
+      if (info.control === 'priority') continue;
+      const n = G.net.nodes.get(info.id); if (!n || Math.abs(n.x - c.x) > hw || Math.abs(n.y - c.y) > hh) continue;
+      for (const e of info.inEdges) for (const lid of graph.edges.get(e)?.lanes ?? []) {
+        const P = graph.lanes[lid].poly, k = P.xs.length - 1;
+        const hx = P.xs[k] - P.xs[k - 1], hy = P.ys[k] - P.ys[k - 1], l = Math.hypot(hx, hy) || 1;
+        const nx = (-hy / l) * LANE_W / 2, ny = (hx / l) * LANE_W / 2, x = P.xs[k] - (hx / l) * 0.6, y = P.ys[k] - (hy / l) * 0.6 - (this.view.exploded ? P.zs[k] * EXPLODE : 0);
+        g.moveTo(x - nx, y - ny).lineTo(x + nx, y + ny).stroke({ width: 0.45, color: 0xe8ecf0, alpha: 0.8 });
+      }
+    }
     for (let i = 0; i + 2 < S.length; i += 3) {
       const info = graph.nodes.get(S[i]); if (!info) continue;
       const n = G.net.nodes.get(S[i]); if (n && (Math.abs(n.x - c.x) > hw || Math.abs(n.y - c.y) > hh)) continue; // off-screen junction
@@ -467,7 +492,7 @@ export class Renderer {
         const pts = net.geo(s.id).pts;
         g.moveTo(pts[0].x, pts[0].y); for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
       }
-      g.stroke({ width: Math.max(3, segWidth({ lanesF: 1, lanesB: 1, median: 0, shoulder: false }) * 0.5), color: r.color, alpha: 0.75, cap: 'round', join: 'round' });
+      g.stroke({ width: Math.max(3 / this.cam.scale, segWidth({ lanesF: 1, lanesB: 1, median: 0, shoulder: false }) * 0.5), color: r.color, alpha: 0.75, cap: 'round', join: 'round' });
     }
     for (const s of stops.values()) {
       if (!net.segs.has(s.seg)) continue;

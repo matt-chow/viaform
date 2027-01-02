@@ -1,8 +1,8 @@
 import { bez, dist, lerp, makePoly, nearestOnPoly, sampleBezier, type Poly, type V2 } from './geom';
-import { ROAD_SPECS, defaultUse } from './roads';
+import { LANE_W, ROAD_SPECS, defaultUse, segWidth } from './roads';
 import type { NetData, NodeData, RoadType, SegData } from './types';
 
-export interface SegGeo { pts: { x: number; y: number; z: number }[]; poly: Poly; minX: number; minY: number; maxX: number; maxY: number }
+export interface SegGeo { pts: { x: number; y: number; z: number }[]; poly: Poly; heads: [V2, V2]; minX: number; minY: number; maxX: number; maxY: number }
 
 const smooth = (t: number) => t * t * (3 - 2 * t);
 const GRID = 200;
@@ -63,7 +63,7 @@ export class Network {
     };
     this.segs.set(id, seg);
     this.adj.get(a)!.push(id); this.adj.get(b)!.push(id);
-    this.clearConn(a); this.clearConn(b);
+    this.clearConn(a); this.clearConn(b); this.dropGeoAt(a); this.dropGeoAt(b);
     this.changed();
     return id;
   }
@@ -74,7 +74,7 @@ export class Network {
   removeSeg(id: number) {
     const s = this.segs.get(id); if (!s) return;
     this.segs.delete(id); this.geoCache.delete(id);
-    for (const n of [s.a, s.b]) { const l = this.adj.get(n); if (l) l.splice(l.indexOf(id), 1); this.clearConn(n); }
+    for (const n of [s.a, s.b]) { const l = this.adj.get(n); if (l) l.splice(l.indexOf(id), 1); this.clearConn(n); this.dropGeoAt(n); }
     this.changed();
   }
 
@@ -95,13 +95,17 @@ export class Network {
       if (sg.a === sg.b) { const l = this.adj.get(keep)!, i = l.indexOf(sid); if (i >= 0) l.splice(i, 1); this.segs.delete(sid); this.geoCache.delete(sid); continue; } // the joined segment collapses
       this.adj.get(keep)!.push(sid); this.touchSeg(sid);
     }
-    this.nodes.delete(drop); this.adj.delete(drop); this.clearConn(keep); this.changed();
+    this.nodes.delete(drop); this.adj.delete(drop); this.clearConn(keep); this.dropGeoAt(keep); this.changed();
   }
 
   /** Remove nodes with no segments. */
   pruneNode(id: number) { if ((this.adj.get(id)?.length ?? 1) === 0) { this.nodes.delete(id); this.adj.delete(id); this.changed(); } }
 
-  touchSeg(id: number) { const s = this.segs.get(id); if (s) { s.ver++; this.geoCache.delete(id); this.changed(); } }
+  touchSeg(id: number) { const s = this.segs.get(id); if (s) { s.ver++; this.geoCache.delete(id); this.dropGeoAt(s.a); this.dropGeoAt(s.b); this.changed(); } }
+  /** A ramp's shape depends on the roads at its ends (rampShift). */
+  private dropGeoAt(n: number) { for (const sid of this.adj.get(n) ?? []) this.geoCache.delete(sid); }
+  /** Redraw key: the version plus the ends, which move when a neighbouring road changes (rampShift). */
+  geoSig(id: number) { const p = this.geo(id).pts, q = p[p.length - 1]; return `${id}:${this.segs.get(id)!.ver}:${Math.round(p[0].x * 10)},${Math.round(p[0].y * 10)},${Math.round(q.x * 10)},${Math.round(q.y * 10)}`; }
   touchNode(id: number) { for (const s of this.adj.get(id) ?? []) this.touchSeg(s); this.changed(); }
 
   moveNode(id: number, x: number, y: number) {
@@ -144,9 +148,18 @@ export class Network {
     const raw = sampleBezier(A, s.c1, s.c2, B, 4);
     const n = raw.length - 1;
     const pts = raw.map((p, i) => ({ x: p.x, y: p.y, z: this.zAt(s, i / n) }));
+    // junction headings come from the drawn curve: the ramp shift below bends the first metres towards the centreline
+    const dir = (p: V2, q: V2): V2 => { const l = Math.hypot(q.x - p.x, q.y - p.y) || 1; return { x: (q.x - p.x) / l, y: (q.y - p.y) / l }; };
+    const heads: [V2, V2] = [dir(pts[0], pts[Math.min(2, n)]), dir(pts[n], pts[Math.max(0, n - 2)])];
+    // ramps leave or join the edge of the road, not its centreline: ease each shifted end back onto the drawn curve
+    const base = makePoly(pts), L = base.length, T = Math.min(60, L * 0.45);
+    for (const [end, nd] of [[0, s.a], [1, s.b]] as const) {
+      const D = this.rampShift(id, nd); if (!D) continue;
+      pts.forEach((p, i) => { const k = smooth(Math.max(0, 1 - (end ? L - base.cum[i] : base.cum[i]) / T)); p.x += D.x * k; p.y += D.y * k; });
+    }
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of pts) { minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); }
-    g = { pts, poly: makePoly(pts), minX, minY, maxX, maxY };
+    g = { pts, poly: makePoly(pts), heads, minX, minY, maxX, maxY };
     this.geoCache.set(id, g);
     return g;
   }
@@ -179,6 +192,10 @@ export class Network {
     this.gridDirty = false;
   }
 
+  /** Roads whose centreline passes within r of the point (segsNear is only the grid cells around it). */
+  segsWithin(x: number, y: number, r: number): number[] {
+    return this.segsNear(x, y, r).filter((id) => nearestOnPoly(this.geo(id).poly, x, y).d <= r);
+  }
   segsNear(x: number, y: number, r: number): number[] {
     if (this.gridDirty) this.rebuildGrid();
     const out = new Set<number>();
@@ -218,12 +235,52 @@ export class Network {
     return best;
   }
 
+  /** Heading of the drawn curve leaving node n (ignores rampShift, which depends on it). */
+  private rawHeading(s: SegData, n: number): V2 {
+    const N = this.nodes.get(n)!;
+    let q: V2 = s.a === n ? s.c1 : s.c2;
+    if (Math.hypot(q.x - N.x, q.y - N.y) < 0.5) q = this.nodes.get(s.a === n ? s.b : s.a)!;
+    const l = Math.hypot(q.x - N.x, q.y - N.y) || 1;
+    return { x: (q.x - N.x) / l, y: (q.y - N.y) / l };
+  }
+
+  /** World offset that moves a one-way ramp's end at node n from the centreline of the wider road it merges
+   *  into or leaves to that road's edge, so its lanes line up with the outer lanes; null if it is not a ramp there.
+   *  Two-way road: the side of the carriageway the ramp's traffic flows with (right-hand traffic).
+   *  One-way road: the side the ramp is drawn on, so left exits stay possible. */
+  rampShift(segId: number, n: number): V2 | null {
+    const s = this.segs.get(segId)!, ids = this.adj.get(n) ?? [];
+    if (ids.length < 3 || (s.lanesF && s.lanesB) || s.a === s.b) return null;
+    const m = s.lanesF || s.lanesB, w = segWidth(s), h = this.rawHeading(s, n), N = this.nodes.get(n)!;
+    let t: SegData | undefined, u: V2 = h;
+    for (const id of ids) {
+      const o = this.segs.get(id)!;
+      if (id === segId || o.a === o.b || segWidth(o) <= w) continue;
+      const ho = this.rawHeading(o, n);
+      if (Math.abs(ho.x * h.x + ho.y * h.y) < Math.cos(0.9)) continue; // not a merge/diverge (0.9 = SHALLOW in lanegraph)
+      if (!t || segWidth(o) > segWidth(t)) { t = o; u = ho; }
+    }
+    if (!t) return null;
+    let nx: number, ny: number, d: number;
+    if (t.lanesF && t.lanesB) {
+      const leaves = s.a === n ? s.lanesF > 0 : s.lanesB > 0;
+      const sg = Math.sign(u.x * h.x + u.y * h.y) * (leaves ? 1 : -1); // the ramp's carriageway flows along sg * u
+      nx = -u.y * sg; ny = u.x * sg;
+      const lanes = (sg > 0) === (t.a === n) ? t.lanesF : t.lanesB;
+      d = t.median / 2 + (lanes - 0.5) * LANE_W - ((m - 1) * LANE_W) / 2;
+    } else {
+      const p = bez(this.nodes.get(s.a)!, s.c1, s.c2, this.nodes.get(s.b)!, 0.5);
+      const side = -u.y * (p.x - N.x) + u.x * (p.y - N.y);
+      if (Math.abs(side) < 1) return null; // straight on: a lane drop, not a ramp
+      nx = -u.y * Math.sign(side); ny = u.x * Math.sign(side);
+      d = (((t.lanesF || t.lanesB) - m) * LANE_W) / 2;
+    }
+    return d < 0.5 ? null : { x: nx * d, y: ny * d };
+  }
+
   /** Heading (unit vector) of a segment leaving node n. */
   headingFrom(segId: number, n: number): V2 {
-    const s = this.segs.get(segId)!; const g = this.geo(segId).pts;
-    const [p, q] = s.a === n ? [g[0], g[Math.min(2, g.length - 1)]] : [g[g.length - 1], g[Math.max(0, g.length - 3)]];
-    const l = Math.hypot(q.x - p.x, q.y - p.y) || 1;
-    return { x: (q.x - p.x) / l, y: (q.y - p.y) / l };
+    return this.geo(segId).heads[this.segs.get(segId)!.a === n ? 0 : 1];
   }
 
   length(segId: number) { return this.geo(segId).poly.length; }

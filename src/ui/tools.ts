@@ -2,14 +2,14 @@
 import type { Graphics } from 'pixi.js';
 import type { Game } from '../game/client';
 import { Network, segDefaults, type SegProps } from '../game/network';
-import { advisories, buildRoad, controls, smoothControls, upgradeSeg, type Anchor } from '../game/edit';
+import { advisories, buildRoad, controls, smoothControls, upgradeSeg, upgraded, segsInBox, type Anchor } from '../game/edit';
 import { bez, nearestOnPoly, sampleBezier, type V2 } from '../game/geom';
 import { ROAD_SPECS, segWidth } from '../game/roads';
 import { segCost } from '../game/costs';
 import { CELL, applyTerrainEdit, heightAt, isWater, type TerrainEdit } from '../game/world';
 import { fitChord, placeBlueprint, planBlueprint, type Blueprint, type Placement, type Plan } from '../game/blueprint';
 import { makePreset } from '../game/presets';
-import { ZONE_COLORS } from '../game/types';
+import { ZONE_COLORS, edgeSeg } from '../game/types';
 import { EXPLODE, levelOf } from '../render/roads';
 import type { Renderer, ToolHandler, WPt } from '../render/renderer';
 import { S, update, type ToolName } from './store';
@@ -48,9 +48,9 @@ function nearNode(c: Ctx, p: WPt, zPref: number, exclude?: number) {
   return best;
 }
 
-function nearSeg(c: Ctx, p: WPt, zPref: number, filter?: (id: number) => boolean) {
-  const net = c.game.net, r = snapR(c);
-  let best: { id: number; t: number; d: number; z: number } | null = null, bs = Infinity;
+/** Every road under the pointer, best first (stacked decks: nearest the working height first). */
+function nearSegs(c: Ctx, p: WPt, zPref: number, filter?: (id: number) => boolean) {
+  const net = c.game.net, r = snapR(c), out: { id: number; t: number; d: number; z: number; on: boolean; score: number }[] = [];
   for (const id of net.segsNear(p.x, p.y, r + 20)) {
     if (filter && !filter(id)) continue;
     const s = net.segs.get(id)!, w = segWidth(s) / 2;
@@ -58,11 +58,13 @@ function nearSeg(c: Ctx, p: WPt, zPref: number, filter?: (id: number) => boolean
     if (h.d > r + w) continue;
     const t = net.tAtS(id, h.s), z = net.zAt(s, t);
     if (!inLayer(c, z)) continue;
-    const score = Math.max(0, h.d - w) + Math.abs(z - zPref) * 0.5;
-    if (score < bs) { bs = score; best = { id, t, d: h.d, z }; }
+    out.push({ id, t, d: h.d, z, on: h.d <= w, score: Math.max(0, h.d - w) + Math.abs(z - zPref) * 0.5 });
   }
-  return best;
+  return out.sort((a, b) => a.score - b.score);
 }
+const nearSeg = (c: Ctx, p: WPt, zPref: number, filter?: (id: number) => boolean) => nearSegs(c, p, zPref, filter)[0] ?? null;
+/** Roads under the pointer as they are drawn: of those the pointer is on, the top deck first. */
+const seenSegs = (c: Ctx, p: WPt) => nearSegs(c, p, 0).sort((a, b) => (a.on && b.on ? b.z - a.z : +b.on - +a.on));
 
 function resolve(c: Ctx, p: WPt, e: { shiftKey: boolean; ctrlKey: boolean }, z: number, from?: Anchor): Anchor {
   const net = c.game.net;
@@ -91,6 +93,19 @@ function anchorMark(g: Graphics, c: Ctx, a: Anchor, scale: number) {
 }
 
 // ---------------------------------------------------------------- road
+/** Dashed rings on dead-end road ends in view: where a new road can continue. */
+function openEnds(g: Graphics, c: Ctx, scale: number) {
+  const net = c.game.net, a = c.r.screenToWorld(0, 0), b = c.r.screenToWorld(innerWidth, innerHeight), seen = new Set<number>();
+  for (const id of net.segsInRect(a.x, a.y, b.x, b.y)) {
+    const sg = net.segs.get(id)!;
+    for (const n of [sg.a, sg.b]) {
+      if (seen.has(n) || net.adj.get(n)?.length !== 1) continue; seen.add(n);
+      const N = net.nodes.get(n)!; if (!inLayer(c, N.z)) continue;
+      g.circle(N.x, Y(c, N.y, N.z), 7 / scale).stroke({ width: 1.5 / scale, color: 0x7fd0ff, alpha: 0.6 });
+    }
+  }
+}
+
 /** A scratch copy of the roads around some points (same ids), for previewing a new road against its neighbours. */
 function previewNet(net: Network, pts: V2[], keep: (number | undefined)[]) {
   const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y), pad = 40;
@@ -100,7 +115,7 @@ function previewNet(net: Network, pts: V2[], keep: (number | undefined)[]) {
 }
 
 /** The road tool's current settings as segment properties. */
-const roadProps = (): SegProps => {
+export const roadProps = (): SegProps => {
   const R = S.road, one = R.oneWay;
   return { type: R.type, lanesF: R.lanesF, lanesB: one ? 0 : R.lanesB, ...(one ? { median: 0 } : {}) };
 };
@@ -144,13 +159,23 @@ function upgradeTool(c: Ctx): ToolHandler {
   return {
     cursor: 'cell',
     down(p) { down = true; changed = []; apply(hit(p)); return true; },
-    move(p) { hover = hit(p); if (down) apply(hover); },
+    move(p) {
+      hover = hit(p); if (down) apply(hover);
+      const net = c.game.net, s = hover !== null ? net.segs.get(hover) : undefined;
+      const name = (x: { type: keyof typeof ROAD_SPECS; lanesF: number; lanesB: number }) => `${ROAD_SPECS[x.type].label} ${x.lanesF}/${x.lanesB}`;
+      if (!s) { S.readout = null; return; }
+      const u = upgraded(s, roadProps()), water = (x: number, y: number) => isWater(c.game.world, x, y);
+      const d = u ? segCost(net, u, water) - segCost(net, s, water) : 0;
+      S.readout = u
+        ? { lines: [`${name(s)} → ${name(u)}`, d >= 0 ? money(d) : `refund ${money(-d * 0.5)}`], state: d > 0 && !c.game.canAfford(d) ? 'bad' : 'ok' }
+        : { lines: [name(s), 'already this type and lanes'], state: 'warn' };
+    },
     up() { if (!down) return; down = false; if (changed.length) commit(c, changed); },
     draw(g) {
-      const net = c.game.net; if (hover === null || !net.segs.has(hover)) return;
-      const pts = net.geo(hover).pts;
-      pts.forEach((q, i) => (i ? g.lineTo(q.x, Y(c, q.y, q.z)) : g.moveTo(q.x, Y(c, q.y, q.z))));
-      g.stroke({ width: segWidth(segDefaults(roadProps())) + 3, color: ROAD_SPECS[S.road.type].color, alpha: 0.6, cap: 'round' });
+      const net = c.game.net, s = hover !== null ? net.segs.get(hover) : undefined; if (!s) return;
+      const same = !upgraded(s, roadProps()); // nothing would change: a thin outline, not the new width
+      net.geo(s.id).pts.forEach((q, i) => (i ? g.lineTo(q.x, Y(c, q.y, q.z)) : g.moveTo(q.x, Y(c, q.y, q.z))));
+      g.stroke(same ? { width: segWidth(s) + 2, color: 0xffffff, alpha: 0.25, cap: 'round' } : { width: segWidth(segDefaults(roadProps())) + 3, color: ROAD_SPECS[S.road.type].color, alpha: 0.6, cap: 'round' });
     },
   };
 }
@@ -200,9 +225,21 @@ function roadTool(c: Ctx): ToolHandler {
       hover = resolve(c, p, e, S.road.elev, start ?? undefined); preview(hover);
     },
     up() { dragCtrl = false; },
-    key(e) { if (e.key === 'Escape') { reset(); return true; } return false; },
+    key(e) {
+      if (e.key === 'Escape') { if (!start) return false; reset(); return true; } // nothing to cancel: Esc leaves the tool
+      if (e.key === 'PageUp' || e.key === 'PageDown') {
+        // the deck heights of the height chips, so one press goes ground → bridge → next deck
+        const steps = [-12, 0, 8, 15, 22], z = S.road.elev, up = e.key === 'PageUp';
+        const next = up ? steps.find((v) => v > z) ?? Math.min(40, z + 7) : [...steps].reverse().find((v) => v < z) ?? Math.max(-30, z - 7);
+        update(() => { S.road.elev = next; });
+        if (hover) { hover = { ...hover, z: hover.node === undefined && !hover.seg ? next : hover.z }; preview(hover); }
+        return true;
+      }
+      return false;
+    },
     cancel: reset,
     draw(g, scale) {
+      openEnds(g, c, scale);
       if (hover) anchorMark(g, c, hover, scale);
       if (!start || !hover) return;
       anchorMark(g, c, start, scale);
@@ -222,7 +259,9 @@ function roadTool(c: Ctx): ToolHandler {
 function selectTool(c: Ctx): ToolHandler {
   let drag: { kind: 'node'; id: number; moved: boolean } | { kind: 'c1' | 'c2'; id: number; moved: boolean } | null = null;
   let hover: { kind: 'node' | 'seg' | 'stop'; id: number } | null = null;
-  update(() => { S.hint = 'Click a road, junction or stop to inspect · drag junctions and curve handles · Del removes'; });
+  let box: { a: WPt; b: WPt } | null = null;
+  const HINT = 'Click a road, junction or stop to inspect · drag junctions and curve handles · Shift+click or Shift+drag selects several roads · Del removes';
+  update(() => { S.hint = HINT; });
   const handleHit = (p: WPt) => {
     const sel = S.sel; if (sel?.kind !== 'seg') return null;
     const s = c.game.net.segs.get(sel.id); if (!s) return null;
@@ -235,20 +274,34 @@ function selectTool(c: Ctx): ToolHandler {
   };
   const select = (sel: typeof S.sel) => update(() => { S.sel = sel; });
   return {
-    down(p) {
+    down(p, e) {
+      if (S.warnings.length) update(() => { S.warnings = []; }); // advisories belong to the last edit, not the next click
+      if (e.shiftKey) { // multi-select: toggle one road, or box-select from empty ground
+        const h = seenSegs(c, p)[0];
+        if (!h) { box = { a: p, b: p }; return true; }
+        update(() => {
+          const set = new Set(S.multi); if (S.sel?.kind === 'seg') set.add(S.sel.id);
+          set.has(h.id) ? set.delete(h.id) : set.add(h.id);
+          S.multi = [...set]; S.sel = S.multi.length ? { kind: 'seg', id: S.multi[S.multi.length - 1] } : null;
+        });
+        return true;
+      }
+      if (S.multi.length) update(() => { S.multi = []; });
       const net = c.game.net, hk = handleHit(p);
       if (hk && S.sel?.kind === 'seg') { drag = { kind: hk, id: S.sel.id, moved: false }; return true; }
       const n = nearNode(c, p, 0);
       if (n !== undefined) { select({ kind: 'node', id: n }); drag = { kind: 'node', id: n, moved: false }; return true; }
       const st = stopAt(p);
       if (st) { select({ kind: 'stop', id: st.id }); return true; }
-      const h = nearSeg(c, p, 0);
-      if (h) { select({ kind: 'seg', id: h.id }); return true; }
+      // clicking the selected road again picks the next road under the pointer: how to reach a deck hidden under another
+      const hs = seenSegs(c, p).map((h) => h.id), i = S.sel?.kind === 'seg' ? hs.indexOf(S.sel.id) : -1;
+      if (hs.length) { select({ kind: 'seg', id: hs[(i + 1) % hs.length] }); update(() => { S.hint = hs.length > 1 ? `${hs.length} roads overlap here · click again for the next one` : HINT; }); return true; }
       void net; select(null);
       return false;
     },
     move(p, e) {
       const net = c.game.net;
+      if (box) { box.b = p; return; }
       if (drag) {
         let { x, y } = p; if (e.ctrlKey) { x = Math.round(x / 5) * 5; y = Math.round(y / 5) * 5; }
         if (drag.kind === 'node') { if (net.nodes.has(drag.id)) net.moveNode(drag.id, x, y); }
@@ -260,9 +313,14 @@ function selectTool(c: Ctx): ToolHandler {
       }
       const n = nearNode(c, p, 0);
       if (n !== undefined) { hover = { kind: 'node', id: n }; return; }
-      const h = nearSeg(c, p, 0); hover = h ? { kind: 'seg', id: h.id } : null;
+      const h = seenSegs(c, p)[0]; hover = h ? { kind: 'seg', id: h.id } : null;
     },
     up(p) {
+      if (box) {
+        const ids = segsInBox(c.game.net, box.a, box.b); box = null;
+        update(() => { S.multi = [...new Set([...S.multi, ...ids])]; S.sel = S.multi.length ? { kind: 'seg', id: S.multi[S.multi.length - 1] } : null; });
+        return;
+      }
       if (!drag) return;
       const net = c.game.net, d = drag; drag = null;
       if (!d.moved) return;
@@ -277,19 +335,26 @@ function selectTool(c: Ctx): ToolHandler {
       commit(c, changed);
     },
     key(e) {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && S.multi.length > 1) {
+        const net = c.game.net, ends = new Set<number>();
+        for (const id of S.multi) { const s = net.segs.get(id); if (s) { ends.add(s.a); ends.add(s.b); net.removeSeg(id); } }
+        ends.forEach((n) => net.pruneNode(n));
+        update(() => { S.multi = []; S.sel = null; }); commit(c); return true;
+      }
       if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel) {
         const net = c.game.net, sel = S.sel;
         if (sel.kind === 'seg' && net.segs.has(sel.id)) { const s = net.segs.get(sel.id)!; net.removeSeg(sel.id); net.pruneNode(s.a); net.pruneNode(s.b); }
         else if (sel.kind === 'node' && net.nodes.has(sel.id)) { const nb = (net.adj.get(sel.id) ?? []).map((id) => net.segs.get(id)!).flatMap((s) => [s.a, s.b]); net.removeNode(sel.id); nb.forEach((n) => net.pruneNode(n)); }
-        else if (sel.kind === 'stop') { const t = c.game.transit; c.game.setTransit({ ...t, stops: t.stops.filter((s) => s.id !== sel.id), routes: t.routes.map((r) => ({ ...r, stops: r.stops.filter((x) => x !== sel.id) })) }); select(null); return true; }
+        else if (sel.kind === 'stop') { const t = c.game.transit; c.game.editTransit({ ...t, stops: t.stops.filter((s) => s.id !== sel.id), routes: t.routes.map((r) => ({ ...r, stops: r.stops.filter((x) => x !== sel.id) })) }); select(null); return true; }
         else return false;
         select(null); commit(c); return true;
       }
-      if (e.key === 'Escape') { select(null); return true; }
+      if (e.key === 'Escape') { if (!S.sel && !S.multi.length) return false; update(() => { S.sel = null; S.multi = []; }); return true; }
       return false;
     },
     draw(g, scale) {
       const net = c.game.net;
+      if (box) g.rect(Math.min(box.a.x, box.b.x), Math.min(box.a.y, box.b.y), Math.abs(box.b.x - box.a.x), Math.abs(box.b.y - box.a.y)).fill({ color: 0x7fd0ff, alpha: 0.08 }).stroke({ width: 1 / scale, color: 0x7fd0ff });
       if (hover?.kind === 'node' && net.nodes.has(hover.id)) { const n = net.nodes.get(hover.id)!; g.circle(n.x, Y(c, n.y, n.z), 6 / scale).stroke({ width: 1.5 / scale, color: 0xffffff, alpha: 0.8 }); }
       else if (hover?.kind === 'seg' && net.segs.has(hover.id)) {
         const s = net.segs.get(hover.id)!, pts = net.geo(s.id).pts;
@@ -380,18 +445,32 @@ function transitTool(c: Ctx): ToolHandler {
     const id = t.nextId++;
     const n = t.stops.filter((s) => s.name.startsWith(muni)).length + 1;
     t.stops.push({ id, seg: h.id, t: h.t, name: `${muni} ${n}`, terminal: false, parkRide: false });
-    G.setTransit(t);
+    G.editTransit(t);
     return id;
+  };
+  let legs: number[][] = [], legsKey = '';
+  /** Draft legs along the roads buses would take, recomputed only when the draft or the network changes. */
+  const draftLegs = () => {
+    const key = S.transit.draft.join(',') + ':' + c.game.net.version;
+    if (key !== legsKey) { legs = c.game.stopLegs(S.transit.draft); legsKey = key; }
+    return legs;
+  };
+  const draftInfo = () => {
+    const L = draftLegs(), net = c.game.net, broken = L.filter((l) => !l.length).length;
+    let m = 0;
+    for (const e of L.flat()) { const p = net.segs.has(edgeSeg(e)) ? net.geo(edgeSeg(e)).pts : []; for (let i = 1; i < p.length; i++) m += Math.hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y); }
+    update(() => { S.readout = S.transit.draft.length < 2 ? null : { lines: [`${S.transit.draft.length} stops · ${(m / 1000).toFixed(1)} km by road`, ...(broken ? [`${broken} leg(s) have no road path (red)`] : ['Enter to create the route'])], state: broken ? 'bad' : 'ok' }; });
   };
   const finish = () => {
     const d = S.transit.draft;
     if (d.length >= 2) {
       const G = c.game, t = structuredClone(G.transit), id = t.nextId++;
       t.routes.push({ id, name: `Route ${t.routes.length + 1}`, kind: 'local', stops: [...d], headway: 600, fleet: 'standard', color: ROUTE_COLORS[t.routes.length % ROUTE_COLORS.length], signalPriority: false });
-      G.setTransit(t);
+      G.editTransit(t);
       update(() => { S.sel = { kind: 'route', id }; });
+      G.toast(`Route ${t.routes.length} created · ${d.length} stops`);
     }
-    update(() => { S.transit.draft = []; }); hint();
+    update(() => { S.transit.draft = []; S.readout = null; }); hint();
   };
   return {
     cursor: 'crosshair',
@@ -404,7 +483,7 @@ function transitTool(c: Ctx): ToolHandler {
       }
       const id = st ?? (hoverRoad ? addStop(hoverRoad) : null);
       if (id !== null && S.transit.draft[S.transit.draft.length - 1] !== id) update(() => { S.transit.draft = [...S.transit.draft, id]; });
-      hint();
+      hint(); draftInfo();
       return true;
     },
     move(p) {
@@ -414,13 +493,18 @@ function transitTool(c: Ctx): ToolHandler {
     },
     key(e) {
       if (e.key === 'Enter' && S.transit.mode === 'route') { finish(); return true; }
-      if (e.key === 'Escape') { update(() => { S.transit.draft = []; }); hint(); return true; }
+      if (e.key === 'Escape') { if (!S.transit.draft.length) return false; update(() => { S.transit.draft = []; S.readout = null; }); hint(); return true; }
       return false;
     },
     draw(g, scale) {
       const net = c.game.net, stops = new Map(c.game.transit.stops.map((s) => [s.id, s]));
       const pts = S.transit.draft.map((id) => stops.get(id)).filter((s) => s && net.segs.has(s.seg)).map((s) => net.pointAt(s!.seg, s!.t));
-      if (pts.length) { pts.forEach((q, i) => (i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y))); g.stroke({ width: 3 / scale, color: 0x3fd0b0, alpha: 0.8 }); }
+      const L = draftLegs();
+      for (const e of L.flat()) { const s = edgeSeg(e); if (!net.segs.has(s)) continue; const p = net.geo(s).pts; g.moveTo(p[0].x, p[0].y); for (let i = 1; i < p.length; i++) g.lineTo(p[i].x, p[i].y); }
+      g.stroke({ width: 5 / scale, color: 0x3fd0b0, alpha: 0.85, cap: 'round', join: 'round' });
+      L.forEach((l, i) => { if (!l.length && pts[i + 1]) g.moveTo(pts[i].x, pts[i].y).lineTo(pts[i + 1].x, pts[i + 1].y); }); // no road path: straight red line
+      g.stroke({ width: 3 / scale, color: 0xff5050, alpha: 0.9 });
+      for (const q of pts) g.circle(q.x, q.y, 7 / scale).fill(0x3fd0b0);
       if (hoverStop !== null) { const s = stops.get(hoverStop)!; const q = net.pointAt(s.seg, s.t); g.circle(q.x, q.y, 10).stroke({ width: 2 / scale, color: 0xffffff }); }
       else if (hoverRoad) { const q = net.pointAt(hoverRoad.id, hoverRoad.t); g.circle(q.x, q.y, 6).fill({ color: 0x3fd0b0, alpha: 0.6 }); }
     },
@@ -438,7 +522,7 @@ export function currentBlueprint(): Blueprint | null {
 }
 
 function interchangeTool(c: Ctx): ToolHandler {
-  let at: WPt = { x: 0, y: 0 }, snapped = false, replace = false;
+  let at: WPt = { x: 0, y: 0 }, snapped = false, replace = false, seen = false; // seen: no ghost or build until the pointer is on the map
   let plan: Plan | null = null, planKey = '', planBp: Blueprint | null = null;
   update(() => { S.hint = 'Click to build · Shift+click replaces roads in the way · R / Shift+R rotate · M mirror · +/− resize'; });
   const placement = (): Placement => ({ x: at.x, y: at.y, rot: S.ic.rot, mirror: S.ic.mirror, scale: S.ic.scale });
@@ -460,7 +544,7 @@ function interchangeTool(c: Ctx): ToolHandler {
   return {
     cursor: 'copy',
     move(p, e) {
-      at = p; snapped = false; replace = e.shiftKey;
+      at = p; snapped = false; replace = e.shiftKey; seen = true;
       if (!S.ic.snap) return;
       const net = c.game.net, R = Math.max(40, 30 / c.r.cam.scale), hwy = (s: { type: string }) => s.type === 'motorway' || s.type === 'expressway';
       const tangent = (id: number, t: number) => { const q1 = net.pointAt(id, Math.max(0, t - 0.01)), q2 = net.pointAt(id, Math.min(1, t + 0.01)); return Math.atan2(q2.y - q1.y, q2.x - q1.x); };
@@ -491,7 +575,7 @@ function interchangeTool(c: Ctx): ToolHandler {
       S.ic.rot = a; snapped = true; roadA = raw;
     },
     down(_p, e) {
-      const bp = currentBlueprint(); if (!bp) return true;
+      const bp = currentBlueprint(); if (!bp || !seen) return true;
       const r = placeBlueprint(c.game.net, bp, placement(), e.shiftKey);
       if (r.errors.length) { c.game.toast(`Can't build here: ${r.errors[0]}`, 'warn'); return true; }
       commit(c, r.added);
@@ -507,7 +591,7 @@ function interchangeTool(c: Ctx): ToolHandler {
     },
     wheel(e) { if (!e.shiftKey && !e.altKey) return false; update(() => { S.ic.rot += Math.sign(e.deltaY) * (Math.PI / 24); }); return true; },
     draw(g, scale) {
-      const pl = currentPlan(); if (!pl) return;
+      const pl = seen ? currentPlan() : null; if (!pl) return;
       const bp = pl.bp, bad = pl.errors.length > 0, net = c.game.net, byK = new Map(bp.nodes.map((n) => [n.k, n]));
       g.circle(at.x, at.y, bp.radius).stroke({ width: 1 / scale, color: bad ? 0xff6060 : snapped ? 0x7fd0ff : 0xffffff, alpha: 0.35 });
       for (const id of pl.conflicts) if (net.segs.has(id)) { // roads in the way
@@ -558,7 +642,7 @@ function trafficTool(c: Ctx): ToolHandler {
 
 export function makeTool(name: ToolName, c: Ctx): ToolHandler {
   c.r.view.zoning = name === 'zone';
-  update(() => { S.warnings = []; S.readout = null; if (name !== 'transit') S.transit.draft = []; });
+  update(() => { S.warnings = []; S.readout = null; if (name !== 'transit') S.transit.draft = []; if (name !== 'select') S.multi = []; });
   switch (name) {
     case 'road': return roadTool(c);
     case 'bulldoze': return bulldozeTool(c);

@@ -103,11 +103,19 @@ export function segIntersect(ax: number, ay: number, bx: number, by: number, cx:
   return t > 1e-3 && t < 1 - 1e-3 && u > 1e-3 && u < 1 - 1e-3 ? t : -1;
 }
 
-export function polysCross(a: Poly, b: Poly): boolean {
-  for (let i = 0; i < a.xs.length - 1; i++)
-    for (let j = 0; j < b.xs.length - 1; j++)
-      if (segIntersect(a.xs[i], a.ys[i], a.xs[i + 1], a.ys[i + 1], b.xs[j], b.ys[j], b.xs[j + 1], b.ys[j + 1]) >= 0) return true;
-  return false;
+export function polysCross(a: Poly, b: Poly): boolean { return crossAt(a, b) >= 0; }
+
+/** Distance along a to its first crossing with b, or -1. */
+export function crossAt(a: Poly, b: Poly): number {
+  for (let i = 0; i < a.xs.length - 1; i++) {
+    let t = Infinity;
+    for (let j = 0; j < b.xs.length - 1; j++) {
+      const u = segIntersect(a.xs[i], a.ys[i], a.xs[i + 1], a.ys[i + 1], b.xs[j], b.ys[j], b.xs[j + 1], b.ys[j + 1]);
+      if (u >= 0 && u < t) t = u;
+    }
+    if (t < Infinity) return a.cum[i] + t * (a.cum[i + 1] - a.cum[i]);
+  }
+  return -1;
 }
 
 /** Minimum radius of curvature along a sampled polyline (metres). */
